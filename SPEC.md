@@ -1,6 +1,6 @@
 # hive-tasks protocol
 
-Status: implemented, 1.6.0. Protocol version v1 (card blobs keep `v: 1`).
+Status: implemented, 1.7.0. Protocol version v1 (card blobs keep `v: 1`).
 
 ## 1. Scope
 
@@ -85,7 +85,7 @@ Implementation sketch (plumbing, no working tree involved):
 | --- | --- |
 | goal | what the worker should achieve; free text, no format |
 | role | who may claim: a role name the team agrees on (coder, tester, reviewer, ...). For a staged card it is the fallback/display role; routing uses the stage role |
-| scope | paths or resource keys the task expects to touch; used for hive leases. A resource key is any stable string such as resource:port:3000 |
+| scope | paths or resource keys the task expects to touch; announced on the hive-consensus lease board, where a live overlap is information, never a refusal. A resource key is any stable string such as resource:port:3000 |
 | after | ids that must be done before this becomes ready |
 | state | see below |
 | owner | agent id while claimed |
@@ -145,30 +145,30 @@ Once a non-final stage is done the card returns to pending while the next stage 
 card back to pending, clears owner, claimedUntil, resultCommit and verdict, keeps attempt
 and increments it, records reason (default "reopened") and writes a reopen event.
 Reopening a pending card is a no-op (exit 0) and does not change attempt. Reopening a
-claimed card releases its hive leases, so no orphan lease is left behind. On a staged
+claimed card releases its announcements, so no orphan announcement is left behind. On a staged
 card reopen always resets the chain (default first stage, --stage KEY selects another),
 including a card that is currently pending.
 
 `rm` is the only destructive command: it removes the card's blob from the task tree in
 one CAS. pending, failed and done cards are deletable. A claimed card is refused
 (exit 2, with a hint to release or reopen it) unless --force is given; --force releases
-exactly that claim's hive leases and then deletes the card, so a forced delete cannot
-strand a lease. Deleting a card is not idempotent: an unknown id is exit 2, and a second
+exactly that claim's announcements and then deletes the card, so a forced delete cannot
+strand an announcement. Deleting a card is not idempotent: an unknown id is exit 2, and a second
 `rm` of the same id reports "no such task". Cards that named the deleted id in `after`
 now have a missing dependency, which the ready computation reports as a data error.
 
 | From | Command | To | Effect |
 | --- | --- | --- | --- |
 | pending | claim | claimed | CAS winner; attempt + 1 |
-| claimed | done | done | releases leases; records resultCommit and verdict |
-| claimed | fail | failed | releases leases; attempt kept |
-| claimed | reopen | pending | releases leases; attempt + 1 |
+| claimed | done | done | releases the claim's announcements; records resultCommit and verdict |
+| claimed | fail | failed | releases the claim's announcements; attempt kept |
+| claimed | reopen | pending | releases the claim's announcements; attempt + 1 |
 | done | reopen | pending | attempt + 1; clears resultCommit and verdict |
 | failed | retry | pending | attempt kept |
 | failed | reopen | pending | attempt + 1 |
 | pending | reopen | pending | no-op (exit 0) |
 | pending/failed/done | rm | deleted | removes the blob in one CAS |
-| claimed | rm --force | deleted | releases the claim's leases, then removes the blob |
+| claimed | rm --force | deleted | releases the claim's announcements, then removes the blob |
 
 - pending: exists, dependencies not satisfied (or no capacity to run it).
 - ready: pending with every id in after in state done. Computed, never stored.
@@ -219,7 +219,7 @@ Rules:
    (or when a claim expired, in which case the stage is reclaimed like any claim).
    done and fail accept only a claimed current stage.
 2. **Advance, do not release.** done marks the current stage done, opens the next stage
-   (pending, owner cleared, leases released) and keeps the card pending. The last stage
+   (pending, owner cleared, announcements released) and keeps the card pending. The last stage
    finishes the card (state done, stageState done). done returns `nextStage` (null when
    the chain is complete).
 3. **Fail stops or rewinds.** fail marks the current stage failed. If the stage has
@@ -237,13 +237,13 @@ Rules:
 
 | Card / stageState | Command | Result | Effect |
 | --- | --- | --- | --- |
-| pending / pending | claim | claimed / claimed | owner, leases, attempt + 1; stage state claimed |
-| claimed / claimed | done (more stages) | pending / pending at next | stage done, next pending, owner cleared, leases released; nextStage returned |
+| pending / pending | claim | claimed / claimed | owner, announcements, attempt + 1; stage state claimed |
+| claimed / claimed | done (more stages) | pending / pending at next | stage done, next pending, owner cleared, announcements released; nextStage returned |
 | claimed / claimed | done (last stage) | done / done | stage done; card done; resultCommit/verdict recorded |
 | claimed / claimed | fail, onFail target done | pending / pending at target | stage failed; target..end pending; attempt + 1; card ready again |
 | claimed / claimed | fail, no usable onFail | failed / failed | whole card failed; stage failed |
 | failed / failed | retry [--stage KEY] | pending / pending at KEY | KEY..end reset to pending, attempt kept |
-| any / any | reopen [--stage KEY] | pending / pending at KEY | KEY..end reset (default first), attempt + 1, leases released |
+| any / any | reopen [--stage KEY] | pending / pending at KEY | KEY..end reset (default first), attempt + 1, announcements released |
 
 ## 5. Ready computation
 
@@ -290,24 +290,29 @@ per-stage acceptance in one shot. The two flags are mutually exclusive.
 Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
 dependency missing, mode freeze, invalid stage chain).
 
-claim couples the card with the hive leases, card first:
+claim couples the card with the hive-consensus announcement board, card first:
 
 1. CAS the card from pending to claimed (this is what picks the single winner);
-2. claim every scope path as a hive lease, all or nothing;
-3. if a lease is refused, CAS the card back to pending with a reason and exit 2.
+2. announce every scope path (refs/hive/v1/lease/<key>/__key__). The claim always
+   succeeds: the latest announcement wins, and a live announcement by another agent is
+   returned as an overlap (in the claim event and in --json) and is otherwise ignored;
+3. done, fail, retry, reopen and rm --force release the announcements the claim owns.
 
-Card-first is deliberate: a lost card race costs nothing, while lease-first would leave
-held leases behind when the card CAS loses. Reverting the card is another CAS we own, so
-no state leaks. A staged card reverts its stageState to pending together with the card.
+Announcements are advisory and never refuse a claim: two agents may hold two cards whose
+scope overlaps, and merge-on-commit reconciles the two edits at commit time. The card is
+the authority; the announcement is the board's visibility. An announcement blob is
+{"v": 1, "agent", "task", "key", "startedAt", "expiresAt"}; release is a
+compare-and-delete of the announcement the caller still owns, so a newer announcer's blob
+is never deleted by an older claim.
 
-done releases the leases and records the verdict (or opens the next stage). fail releases
-the leases and keeps the attempt counter. retry accepts failed cards and returns the card
-to pending (or resets the chain to a stage). reopen accepts every stored state, returns
-the card to pending and releases a claimed card's leases (section 4). add --review-of
-links a review card to its upstream (section 4.1). rm deletes pending, failed and done
-cards, and refuses a
-claimed card (exit 2) unless --force, which releases the claim's leases first; it prints
-the deleted card (with `deleted: true`) under --json.
+done releases the announcements and records the verdict (or opens the next stage). fail
+releases the announcements and keeps the attempt counter. retry accepts failed cards and
+returns the card to pending (or resets the chain to a stage). reopen accepts every stored
+state, returns the card to pending and releases a claimed card's announcements
+(section 4). add --review-of links a review card to its upstream (section 4.1). rm
+deletes pending, failed and done cards, and refuses a claimed card (exit 2) unless
+--force, which releases the claim's announcements first; it prints the deleted card
+(with `deleted: true`) under --json.
 
 ## 7. Role resolution (dispatchers)
 
@@ -371,7 +376,7 @@ Stage events are additional lines next to the task event:
 
 ## 9. Requirements
 
-- hive-consensus >= 1.2.0 (leases, board, mode, verdict, events).
+- hive-consensus >= 1.5.0 (announcement board, board, mode, verdict, events).
 - git >= 2.40.
 - No network, no database, no daemon.
 

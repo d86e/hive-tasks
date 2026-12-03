@@ -12,7 +12,7 @@ refs/hive/v1/tasks      -> tree
   auth-token-a1b2       -> blob (the card)
 ```
 
-No server, no database, no queue process. A claim is a compare-and-swap on that one ref, so exactly one agent wins, and the paths it touches are leased through [hive-consensus](https://github.com/d86e/hive-consensus) at the same time.
+No server, no database, no queue process. A claim is a compare-and-swap on that one ref, so exactly one agent wins a card; the paths it touches are announced on the [hive-consensus](https://github.com/d86e/hive-consensus) board, where overlaps are visible information rather than a refusal.
 
 > ~1,400 lines, zero dependencies, git >= 2.40
 
@@ -69,16 +69,16 @@ token-tests-ba66                  pending  tester     token tests
 | show <id> [--json] | one card, its stage chain, and the resolved role source |
 | ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
 | next [--role R] | the single best candidate |
-| claim <id> --agent A [--ttl 5m] | card CAS, then hive leases on the scope |
+| claim <id> --agent A [--ttl 5m] | card CAS, then announce the scope paths on the hive-consensus board |
 | renew <id> [--ttl 5m] | extend a claim so a long run is not stolen |
-| done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release leases, record resultCommit; on a staged card it opens the next stage; --verify runs the current stage acceptance first |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release the claim's announcements, record resultCommit; on a staged card it opens the next stage; --verify runs the current stage acceptance first |
 | plan --file plan.json | create a whole dependency tree in one transaction |
 | fail <id> --reason R | failure is data: attempt stays; a stage with a done onFail target rewinds instead |
 | retry <id> [--stage KEY] | failed back to pending (or reset a chain to KEY) |
-| reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases; a staged card resets to KEY (default the first stage) |
-| rm <id> [--force] [--json] | delete a pending/failed/done card; a claimed card is refused (exit 2) unless --force, which releases its leases first |
+| reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's announcements; a staged card resets to KEY (default the first stage) |
+| rm <id> [--force] [--json] | delete a pending/failed/done card; a claimed card is refused (exit 2) unless --force, which releases its announcements first |
 
-Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
+Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze).
 
 ## Resource keys
 
@@ -90,8 +90,9 @@ hive-tasks add --title "run the dev server" --scope src/web --scope resource:por
 hive-tasks add --title "migrate"            --scope resource:db:dev
 ~~~
 
-Two cards that name the same resource cannot be claimed at the same time, which is the
-same guarantee files get. Nothing else is required: no daemon watches ports.
+Two cards that name the same resource can be claimed at the same time: the claim
+announces the key and reports an existing live announcement as an overlap. Nothing else
+is required: no daemon watches ports, and no claim is refused because of one.
 
 ## Stats
 
@@ -104,11 +105,15 @@ Counts by state and role, plus the oldest pending card.
 
 ## How a claim works
 
-1. the card CAS moves pending -> claimed in the task tree (one winner);
-2. the scope paths are claimed as hive leases, all or nothing;
-3. if a lease is refused, the card is reverted to pending with a reason.
+1. the card CAS moves pending -> claimed in the task tree (one winner per card);
+2. every scope path is announced on the hive-consensus lease board; the latest
+   announcement wins and a live announcement by another agent is reported as an
+   overlap;
+3. done, fail, retry, reopen and rm --force release the announcements their claim owns.
 
-Reverting is another CAS we own, so a lost race never strands a lease. The card is the authority; the leases are the courtesy that keeps two agents out of the same file.
+Announcements never refuse a card: two agents may hold two cards whose scope overlaps,
+which is exactly what the queue must allow. merge-on-commit reconciles the two edits at
+commit time; the card is the authority, the announcement is visibility for the board.
 
 ## When an agent dies
 
@@ -135,11 +140,11 @@ stale-card-1a2b  deleted  [pending]  stale card
 
 $ hive-tasks rm working-card-9f8e
 hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it first, or use --force   # exit 2
-$ hive-tasks rm working-card-9f8e --force     # releases the claim's leases, then deletes
+$ hive-tasks rm working-card-9f8e --force     # releases the claim's announcements, then deletes
 ~~~
 
 pending, failed and done cards are deletable. A claimed card is protected on
-purpose: delete it with --force, which releases exactly that claim's hive leases first, so
+purpose: delete it with --force, which releases exactly that claim's announcements first, so
 no lease is stranded. An unknown id is exit 2, and a second delete reports "no such task"
 instead of pretending to succeed.
 

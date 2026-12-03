@@ -37,7 +37,7 @@ const USAGE = [
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
-  "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then hive leases",
+  "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then announce scope paths",
   "  hive-tasks renew <id> [--ttl 5m]                 extend a claim",
   "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction",
   "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
@@ -309,7 +309,7 @@ function run(argv) {
       return printTask(readTask(repo, id), options.json);
     }
 
-    // A claimed card may still hold hive leases; release exactly the claim we reset.
+    // A claimed card may still hold announcements; release exactly the claim we reset.
     if (previous.state === "claimed") releaseLeases(repo, { paths: previous.scope, agent: previous.owner || agent });
     append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt, stage: isStaged(reopened) ? reopened.stage : undefined });
     return printTask(reopened, options.json);
@@ -344,7 +344,7 @@ function run(argv) {
       fail(error.message, 2);
     }
 
-    // --force deletes a claimed card only after releasing exactly the leases
+    // --force deletes a claimed card only after releasing exactly the announcements
     // that claim holds, so a forced delete cannot strand them.
     if (deleted.state === "claimed") releaseLeases(repo, { paths: deleted.scope, agent: deleted.owner || agent });
     append(repo, { actor: agent, kind: "task_delete", task: id, id, state: deleted.state });
@@ -476,20 +476,21 @@ function run(argv) {
 
     if (!claimed) fail("could not claim " + id, 2);
 
-    const leases = claimLeases(repo, { paths: claimed.scope, agent, ttlMs, taskId: claimed.id });
-    if (leases.granted === false) {
-      const holder = leases.denied[0];
-      mutate(repo, (tasks) => tasks.map((entry) => {
-        if (entry.id !== id) return entry;
-        return transition(entry, "pending", { owner: null, claimedUntil: null, reason: "lease held by " + (holder ? holder.agent : "another agent"), ...stageStatePatch(entry, "pending") });
-      }));
-      const detail = holder ? " (" + holder.agent + " holds " + holder.key + ")" : "";
-      fail("could not claim " + id + ": path busy" + detail, 2);
-    }
-
+    // Announcements are information, never a gate: the card claim already
+    // succeeded, and a live announcement by someone else is reported as an
+    // overlap instead of reverting the card.
+    const announcements = claimLeases(repo, { paths: claimed.scope, agent, ttlMs, taskId: claimed.id });
     publishPresence(repo, { agent, task: claimed, state: "working", files: claimed.scope });
-    append(repo, { actor: agent, kind: "task_claim", task: claimed.id, attempt: claimed.attempt, stage: isStaged(claimed) ? claimed.stage : undefined });
-    return printTask(claimed, options.json);
+    append(repo, {
+      actor: agent,
+      kind: "task_claim",
+      task: claimed.id,
+      attempt: claimed.attempt,
+      stage: isStaged(claimed) ? claimed.stage : undefined,
+      ...(announcements.overlaps.length > 0 ? { overlaps: announcements.overlaps } : {}),
+    });
+    const extra = announcements.overlaps.length > 0 ? { overlaps: announcements.overlaps } : {};
+    return printTask(claimed, options.json, extra);
   }
 
   if (command === "done" || command === "fail" || command === "retry") {

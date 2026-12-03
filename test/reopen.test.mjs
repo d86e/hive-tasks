@@ -72,7 +72,7 @@ test("reopening a pending card is a no-op and stays idempotent", () => {
   assert.ok(noops.every((event) => event.noop === true));
 });
 
-test("reopen of a claimed card releases its hive leases", () => {
+test("reopen of a claimed card releases its announcements", () => {
   const dir = makeRepo();
   const id = add(dir, ["--title", "work", "--scope", "src/a.ts"]);
   const claim = tasks(dir, ["claim", id, "--agent", "agent-A"]);

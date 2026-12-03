@@ -61,7 +61,7 @@ test("a claimed card is refused without --force and keeps its lease", () => {
   assert.deepEqual(leaseRefs(dir), ["refs/hive/v1/lease/src/a.ts/__key__"]);
 });
 
-test("rm --force releases the claim's leases before deleting a claimed card", () => {
+test("rm --force releases the claim's announcements before deleting a claimed card", () => {
   const dir = makeRepo();
   const id = add(dir, ["--title", "force me", "--scope", "src/a.ts"]);
   assert.equal(tasks(dir, ["claim", id, "--agent", "agent-A"]).status, 0);

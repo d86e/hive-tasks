@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-04
+
+### Changed
+
+- claim is announcement-only. A card claim always succeeds; the scope paths are
+  announced on the hive-consensus lease board instead of being taken as exclusive
+  leases. The latest announcer per key wins, and a live announcement by another agent
+  is reported as an overlap in the claim event and in `--json`, never as a refusal.
+- done, fail, retry, reopen and rm --force release the announcements the claim owns; a
+  release only deletes the blob this claim still wrote, so a newer announcer survives.
+- Two agents may claim two cards whose scope overlaps, which is what the queue needs;
+  merge-on-commit reconciles the edits at commit time.
+
+### Removed
+
+- The `path busy` refusal and the card-revert branch behind it.
+
+### Tests
+
+- 43 node:test scenarios: the original 41 unchanged, plus two cards on one scope claimed
+  by different agents (both claimed, both visible on the hive board, overlap reported)
+  and release ownership for a superseded announcement.
+
 ## [1.6.0] - 2026-12-04
 
 ### Changed

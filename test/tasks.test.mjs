@@ -36,7 +36,7 @@ test("dependencies gate readiness", () => {
   assert.deepEqual(JSON.parse(tasks(dir, ["ready", "--json"]).stdout).map((task) => task.id), [second]);
 });
 
-test("claim sets the owner and takes hive leases", () => {
+test("claim sets the owner and announces the scope", () => {
   const dir = makeRepo();
   const id = add(dir, ["--title", "work", "--scope", "src/a.ts"]);
   const claimed = tasks(dir, ["claim", id, "--agent", "agent-A"]);
@@ -52,6 +52,60 @@ test("claim sets the owner and takes hive leases", () => {
 
   const second = tasks(dir, ["claim", id, "--agent", "agent-B"]);
   assert.equal(second.status, 2);
+});
+
+test("two cards on one scope are claimed by different agents and both show on the board", () => {
+  const dir = makeRepo();
+  const first = add(dir, ["--title", "first", "--scope", "src/a.ts"]);
+  const second = add(dir, ["--title", "second", "--scope", "src/a.ts"]);
+
+  const a = tasks(dir, ["claim", first, "--agent", "agent-A"]);
+  assert.equal(a.status, 0, a.stderr);
+  const b = tasks(dir, ["claim", second, "--agent", "agent-B", "--json"]);
+  assert.equal(b.status, 0, b.stderr);
+
+  // The claim always succeeds; the other live announcement is information only.
+  const announced = JSON.parse(b.stdout);
+  assert.equal(announced.state, "claimed");
+  assert.equal(announced.owner, "agent-B");
+  assert.equal(announced.overlaps.length, 1);
+  assert.equal(announced.overlaps[0].agent, "agent-A");
+  assert.equal(announced.overlaps[0].key, "src/a.ts");
+  assert.equal(announced.overlaps[0].task, first);
+
+  const cards = list(dir);
+  const claimed = cards.map((card) => [card.id, card.state, card.owner]).sort();
+  assert.deepEqual(claimed, [[first, "claimed", "agent-A"], [second, "claimed", "agent-B"]].sort());
+  assert.equal(cards.find((card) => card.id === second).reason, null);
+
+  // The announcement board keeps the latest announcer per key.
+  const refs = git(dir, ["for-each-ref", "refs/hive/v1/lease", "--format=%(refname)"]);
+  assert.equal(refs, "refs/hive/v1/lease/src/a.ts/__key__");
+  const latest = JSON.parse(git(dir, ["cat-file", "blob", "refs/hive/v1/lease/src/a.ts/__key__"]));
+  assert.equal(latest.agent, "agent-B");
+  assert.equal(latest.task, second);
+
+  // Both agents are visible on the hive board while their claims are live.
+  const board = git(dir, ["for-each-ref", "refs/hive/v1/board", "--format=%(refname)"]).split("\n");
+  assert.ok(board.includes("refs/hive/v1/board/agent-A/__key__"), "agent-A is not on the board");
+  assert.ok(board.includes("refs/hive/v1/board/agent-B/__key__"), "agent-B is not on the board");
+  const presence = JSON.parse(git(dir, ["cat-file", "blob", "refs/hive/v1/board/agent-B/__key__"]));
+  assert.equal(presence.task, second);
+  assert.equal(presence.state, "working");
+});
+
+test("done releases only the announcement the finisher still owns", () => {
+  const dir = makeRepo();
+  const first = add(dir, ["--title", "first", "--scope", "src/a.ts"]);
+  const second = add(dir, ["--title", "second", "--scope", "src/a.ts"]);
+  assert.equal(tasks(dir, ["claim", first, "--agent", "agent-A"]).status, 0);
+  assert.equal(tasks(dir, ["claim", second, "--agent", "agent-B"]).status, 0);
+
+  // agent-B re-announced the key, so agent-A must leave that announcement alone.
+  assert.equal(tasks(dir, ["done", first]).status, 0);
+  assert.equal(git(dir, ["for-each-ref", "refs/hive/v1/lease", "--format=%(refname)"]), "refs/hive/v1/lease/src/a.ts/__key__");
+  assert.equal(tasks(dir, ["done", second]).status, 0);
+  assert.equal(git(dir, ["for-each-ref", "refs/hive/v1/lease", "--format=%(refname)"]), "");
 });
 
 test("only one of two concurrent claims wins", async () => {
@@ -70,7 +124,7 @@ test("only one of two concurrent claims wins", async () => {
   assert.equal(list(dir)[0].owner, statuses[0] === 0 ? "a" : "b");
 });
 
-test("done releases the lease and records a verdict", () => {
+test("done releases the announcement and records a verdict", () => {
   const dir = makeRepo();
   const id = add(dir, ["--title", "work", "--scope", "src/a.ts"]);
   tasks(dir, ["claim", id, "--agent", "agent-A"]);

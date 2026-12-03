@@ -12,7 +12,7 @@ refs/hive/v1/tasks      -> 一棵树
   auth-token-a1b2       -> blob（任务卡）
 ```
 
-没有服务端、没有数据库、没有队列进程。认领就是对这个 ref 的一次 CAS，所以只有一个 agent 能赢；它要碰的路径同时在 [hive-consensus](https://github.com/d86e/hive-consensus) 里被租下。
+没有服务端、没有数据库、没有队列进程。认领就是对这个 ref 的一次 CAS，所以一张卡只有一个 agent 能赢；它要碰的路径会公告到 [hive-consensus](https://github.com/d86e/hive-consensus) 的看板上，重叠只是可见的信息，不会拒绝任何认领。
 
 > 约 1,400 行 · 零依赖 · git >= 2.40
 
@@ -69,16 +69,16 @@ token-tests-ba66                  pending  tester     token 测试
 | show <id> [--json] | 单张卡、它的阶段链，以及解析到的角色来源 |
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 卡，按优先级、再按时间排序 |
 | next [--role R] | 只给最优的那一张 |
-| claim <id> --agent A [--ttl 5m] | 先卡片 CAS，再对 scope 拿 hive 租约 |
+| claim <id> --agent A [--ttl 5m] | 先卡片 CAS，再把 scope 路径公告到 hive-consensus 看板 |
 | renew <id> [--ttl 5m] | 续期认领，长任务不会被抢 |
-| done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放租约、记录 resultCommit；带阶段的卡会打开下一阶段；--verify 先跑当前阶段的验收 |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放认领的公告、记录 resultCommit；带阶段的卡会打开下一阶段；--verify 先跑当前阶段的验收 |
 | plan --file plan.json | 一次事务创建整棵依赖树 |
 | fail <id> --reason R | 失败是数据：attempt 保留；阶段有已 done 的 onFail 目标时改为回退 |
 | retry <id> [--stage KEY] | failed 回到 pending（或把链复位到 KEY） |
-| reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约；带阶段的卡复位到 KEY（默认第一阶段） |
-| rm <id> [--force] [--json] | 删除 pending/failed/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放租约再删 |
+| reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的公告；带阶段的卡复位到 KEY（默认第一阶段） |
+| rm <id> [--force] [--json] | 删除 pending/failed/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放公告再删 |
 
-退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
+退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze）。
 
 ## 资源 key
 
@@ -89,7 +89,7 @@ hive-tasks add --title "起 dev server" --scope src/web --scope resource:port:30
 hive-tasks add --title "跑迁移"        --scope resource:db:dev
 ~~~
 
-两张卡写了同一个资源，就不可能同时被认领——和文件拿到的是同一种保证。不需要额外的东西：没有守护进程去盯端口。
+两张卡写了同一个资源，可以同时被认领：后一次认领会公告这个 key，并把人家的存活公告作为 overlap 返回。不需要额外的东西：没有守护进程去盯端口，也没有认领会因此被拒。
 
 ## 统计
 
@@ -102,11 +102,11 @@ hive-tasks stats --json
 
 ## claim 怎么走
 
-1. 卡片 CAS 把 pending 推到 claimed（唯一赢家）；
-2. 对 scope 里的路径拿 hive 租约，要么全拿要么不拿；
-3. 租约被拒就把卡 CAS 回 pending 并记原因。
+1. 卡片 CAS 把 pending 推到 claimed（一张卡唯一赢家）；
+2. scope 里每个路径都公告到 hive-consensus 的租约看板：后来者覆盖公告，别人的存活公告作为 overlap 返回；
+3. done、fail、retry、reopen 和 rm --force 释放这次认领自己写的公告。
 
-回滚是我们自己持有的另一次 CAS，所以输掉竞争不会泄漏租约。**卡是权威，租约是礼貌**——它只是让两个 agent 不去碰同一个文件。
+公告永远不拒绝认领：两个 agent 可以同时持有 scope 重叠的两张卡，队列本来就该允许这种情况。真正撞车的改动由 merge-on-commit 在提交时合并；**卡是权威，公告是看板上的可见性**。
 
 ## agent 中途死掉怎么办
 

@@ -39,40 +39,93 @@ export function readMode(repo) {
   return (readBlob(repo, MODE_REF) || { mode: "free" }).mode;
 }
 
-/** Claim every scope path or none of them. An expired lease is taken over. */
+/** One consistent observation of a lease ref: its sha and parsed blob. */
+function readEntry(repo, ref) {
+  const rev = git(["rev-parse", "--verify", "--quiet", ref], { cwd: repo.top, allowFail: true });
+  if (rev.status !== 0) return { sha: null, value: null };
+  const sha = rev.stdout.trim();
+  try {
+    return { sha, value: JSON.parse(out(["cat-file", "blob", sha], { cwd: repo.top })) };
+  } catch {
+    return { sha, value: null };
+  }
+}
+
+/** Write one announcement with no compare-and-swap: the last announcer wins. */
+function replaceAnnouncement(repo, ref, value) {
+  const blob = out(["hash-object", "-w", "--stdin"], { cwd: repo.top, input: JSON.stringify(value) });
+  return git(["update-ref", ref, blob], { cwd: repo.top, allowFail: true }).status === 0;
+}
+
+/**
+ * Announce every scope path. Announcements never fail and never block a claim.
+ *
+ * The consensus layer is a shared announcement board: the latest announcer per
+ * key wins, and a live announcement by another agent is reported as an overlap
+ * (information) instead of refusing the card. merge-on-commit reconciles two
+ * agents writing the same file at commit time.
+ *
+ * Returns { granted: true, keys, overlaps: [{ key, agent, task, expiresAt }] }.
+ */
 export function claimLeases(repo, { paths, agent, ttlMs, taskId }) {
-  const keys = paths.map(toKey);
-  if (keys.length === 0) return { granted: true, denied: [] };
+  const keys = [];
+  for (const path of paths) {
+    const key = toKey(path);
+    if (!keys.includes(key)) keys.push(key);
+  }
+  if (keys.length === 0) return { granted: true, keys, overlaps: [] };
 
-  const now = Date.now();
-  const lines = ["start"];
-  const denied = [];
-
-  for (const key of keys) {
-    const ref = leaseRef(key);
-    const current = readBlob(repo, ref);
-    if (current && current.agent !== agent && Date.parse(current.expiresAt) > now) {
-      denied.push({ key, agent: current.agent, expiresAt: current.expiresAt });
-      continue;
+  let overlaps = [];
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const now = Date.now();
+    const entries = new Map();
+    overlaps = [];
+    for (const key of keys) {
+      const entry = readEntry(repo, leaseRef(key));
+      entries.set(key, entry);
+      const current = entry.value;
+      if (
+        current &&
+        Date.parse(current.expiresAt) > now &&
+        (current.agent !== agent || (current.task || "") !== (taskId || ""))
+      ) {
+        overlaps.push({ key, agent: current.agent, task: current.task || "", expiresAt: current.expiresAt });
+      }
     }
-    const value = {
+
+    const lines = ["start"];
+    for (const key of keys) {
+      const entry = entries.get(key);
+      const value = {
+        v: 1,
+        agent,
+        task: taskId || "",
+        key,
+        startedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + ttlMs).toISOString(),
+      };
+      const blob = out(["hash-object", "-w", "--stdin"], { cwd: repo.top, input: JSON.stringify(value) });
+      lines.push("update " + leaseRef(key) + " " + blob + " " + (entry.sha || "0".repeat(blob.length)));
+    }
+    lines.push("prepare", "commit");
+    const result = git(["update-ref", "--stdin"], { cwd: repo.top, input: lines.join("\n") + "\n", allowFail: true });
+    if (result.status === 0) return { granted: true, keys, overlaps };
+  }
+
+  // Announcements are advisory: after repeated contention the last write wins
+  // instead of turning an announcement into a failure.
+  const now = Date.now();
+  for (const key of keys) {
+    replaceAnnouncement(repo, leaseRef(key), {
       v: 1,
       agent,
       task: taskId || "",
       key,
       startedAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlMs).toISOString(),
-    };
-    const blob = out(["hash-object", "-w", "--stdin"], { cwd: repo.top, input: JSON.stringify(value) });
-    const currentSha = git(["rev-parse", "--verify", "--quiet", ref], { cwd: repo.top, allowFail: true }).stdout.trim();
-    lines.push("update " + ref + " " + blob + " " + (currentSha || "0".repeat(blob.length)));
+    });
   }
-
-  if (denied.length > 0) return { granted: false, denied };
-
-  lines.push("prepare", "commit");
-  const result = git(["update-ref", "--stdin"], { cwd: repo.top, input: lines.join("\n") + "\n", allowFail: true });
-  return { granted: result.status === 0, denied: [], stderr: (result.stderr || "").trim() };
+  return { granted: true, keys, overlaps };
 }
 
 export function releaseLeases(repo, { paths, agent }) {
