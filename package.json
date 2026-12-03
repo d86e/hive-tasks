@@ -1,0 +1,17 @@
+{
+  "name": "hive-tasks",
+  "version": "0.0.0",
+  "description": "Task cards for agent teams that coordinate through hive-consensus. Design phase.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {},
+  "license": "MIT",
+  "author": "Tommy <thf85@qq.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/d86e/hive-tasks.git"
+  }
+}

@@ -1,0 +1,142 @@
+# hive-tasks protocol (draft)
+
+Status: draft, not implemented. Target: 1.0.0.
+
+## 1. Scope
+
+hive-tasks stores work items for a team that coordinates through hive-consensus. It
+defines:
+
+- where a task lives (a git ref, same namespace family as hive);
+- the task blob and its state machine;
+- how a task is claimed, finished and failed, with compare-and-swap;
+- what "ready" means, and the CLI surface a dispatcher consumes.
+
+It does not start agents, split goals, run tests, or store patches.
+
+## 2. Namespace
+
+Tasks live beside hive state, under the same leaf rule:
+
+```
+refs/hive/v1/task/<id>/__key__
+```
+
+<id> is a short slug: lowercase letters, digits and dashes, 4 to 40 characters,
+generated from the title and a random suffix (for example auth-token-a1b2). It is
+immutable once created.
+
+The __key__ leaf is required for the same reason as in hive: every ref must be a leaf,
+or a task id could collide with a ref file of the same name.
+
+## 3. Task blob
+
+```json
+{
+  "v": 1,
+  "id": "auth-token-a1b2",
+  "title": "auth() takes an object",
+  "goal": "Change auth(token) to auth({ token }) and update call sites.",
+  "role": "coder",
+  "scope": ["src/auth.ts", "src/token.ts"],
+  "after": ["schema-migration-7c1d"],
+  "state": "pending",
+  "owner": null,
+  "attempt": 0,
+  "verdict": null,
+  "createdBy": "queen",
+  "createdAt": "2026-12-03T15:00:00.000Z",
+  "updatedAt": "2026-12-03T15:00:00.000Z"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| goal | what the worker should achieve; free text, no format |
+| role | who may claim: a role name the team agrees on (coder, tester, reviewer, ...) |
+| scope | paths the task is expected to touch; used to claim hive leases |
+| after | ids that must be done before this becomes ready |
+| state | see below |
+| owner | agent id while claimed |
+| attempt | incremented on every claim; used to stop retry loops |
+| verdict | pass or fail, copied from the hive verdict when done |
+
+## 4. State machine
+
+```
+            (dependencies done)
+  pending ------------------------> ready
+     ^                               | claim
+     | retry                         v
+   failed <--------- claimed ----> done
+     ^                |
+     +--- blocked <---+  (timeout, conflict, manual)
+```
+
+- pending: exists, dependencies not satisfied (or no capacity to run it).
+- ready: pending with every id in after in state done. Computed, never stored.
+- claimed: a dispatcher claimed it; owner and attempt are set.
+- done: owner finished and (optionally) a verdict was recorded.
+- failed: the run failed; retry moves it back to pending with attempt preserved.
+- blocked: cannot proceed (conflict, missing dependency, manual hold).
+
+Stored states are pending, claimed, done, failed, blocked. ready is always computed.
+
+Every transition is a compare-and-swap on the task ref: read the blob, verify the
+current state, write the new blob with the ref's current sha as the expected value.
+Two claimants therefore cannot both win.
+
+## 5. Ready computation
+
+A task is ready when:
+
+1. state is pending;
+2. every id in after exists and is done;
+3. hive mode is free (or the dispatcher was started with --force).
+
+A missing dependency id is a data error: report it, do not treat it as satisfied.
+
+## 6. CLI
+
+```
+hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G]
+hive-tasks list [--json] [--state S] [--role R]
+hive-tasks ready [--json] [--limit N] [--role R]
+hive-tasks show <id> [--json]
+hive-tasks claim <id> --agent A [--ttl 5m]
+hive-tasks done <id> [--sha S] [--verdict pass|fail]
+hive-tasks fail <id> --reason R
+hive-tasks retry <id>
+hive-tasks block <id> --reason R
+hive-tasks unblock <id>
+```
+
+Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
+dependency missing, mode freeze).
+
+claim is atomic with the hive lease: first claim every scope path through hive, then
+CAS the task. If the task CAS fails (someone else claimed it in between), the leases
+are released again. The reverse order would leave a task marked claimed with no lease.
+
+done releases the leases and records the verdict. fail releases the leases and keeps
+the attempt counter.
+
+## 7. Events
+
+Each command appends one line to .hive/events.jsonl:
+
+```json
+{ "ts": "...", "actor": "worker-3", "kind": "task_claim", "task": "auth-token-a1b2", "attempt": 1 }
+```
+
+kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block, task_unblock.
+
+## 8. Requirements
+
+- hive-consensus >= 1.2.0 (leases, board, mode, verdict, events).
+- git >= 2.40.
+- No network, no database, no daemon.
+
+## 9. Open questions
+
+See docs/RFC-0001-task-cards.md section "Open questions".
