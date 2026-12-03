@@ -42,8 +42,7 @@ const USAGE = [
   "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction",
   "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
   "  hive-tasks fail <id> --reason R",
-  "  hive-tasks retry <id> [--stage KEY]",
-  "  hive-tasks block <id> --reason R | unblock <id>",
+  "  hive-tasks retry <id> [--stage KEY]              failed back to pending",
   "  hive-tasks reopen <id> [--reason R] [--agent A] [--stage KEY]",
   "                                      any state back to pending, attempt+1; a staged card",
   "                                      resets to KEY (default the first stage)",
@@ -493,7 +492,7 @@ function run(argv) {
     return printTask(claimed, options.json);
   }
 
-  if (command === "done" || command === "fail" || command === "retry" || command === "block" || command === "unblock") {
+  if (command === "done" || command === "fail" || command === "retry") {
     const id = options.args[0];
     if (!id) fail(command + " needs a task id", 2);
     const agent = options.agent || process.env.HIVE_AGENT || "unknown";
@@ -506,8 +505,7 @@ function run(argv) {
 
     if ((command === "done" || command === "fail") && current.state !== "claimed") fail("task " + id + " is " + current.state + ", not claimed", 2);
     if ((command === "done" || command === "fail") && isStaged(current) && current.stageState !== "claimed") fail("task " + id + " stage " + current.stage + " is " + current.stageState + ", not claimed", 2);
-    if (command === "retry" && current.state !== "failed" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not failed or blocked", 2);
-    if (command === "unblock" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not blocked", 2);
+    if (command === "retry" && current.state !== "failed") fail("task " + id + " is " + current.state + ", not failed", 2);
 
     if (command === "done" && options.verify) {
       const acceptance = isStaged(current) ? ((currentStage(current) || {}).acceptance || current.acceptance) : current.acceptance;
@@ -564,19 +562,6 @@ function run(argv) {
         }
         return { targetState: "failed", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
       }
-      if (command === "block") {
-        if (isStaged(task)) {
-          const blocked = failStage(task, "blocked");
-          const events = blocked.rewound ? [{ kind: "stage_rewound", from: blocked.from, stage: blocked.to, attempt: (task.attempt || 0) + 1 }] : [];
-          return {
-            targetState: blocked.rewound ? "pending" : "blocked",
-            nextStage: null,
-            patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...blocked.patch },
-            events,
-          };
-        }
-        return { targetState: "blocked", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
-      }
       if (command === "retry") {
         if (isStaged(task)) {
           const reset = resetStage(task, target || task.stage);
@@ -584,11 +569,6 @@ function run(argv) {
         }
         return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
       }
-      // unblock
-      if (isStaged(task)) {
-        return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...stageStatePatch(task, "pending") }, events: [] };
-      }
-      return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
     }
 
     // A review card that fails sends its upstream card back to pending, so a

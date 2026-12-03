@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-04
+
+### Changed
+
+- The state machine has exactly four states: pending, claimed, done and failed. The
+  blocked state is removed; a card that cannot proceed is failed with a reason.
+- Stage runtime states are the same four. fail marks the current stage failed; a stage
+  with a done onFail target still rewinds the chain.
+- `block` and `unblock` are no longer commands. Use `fail <id> --reason R` to mark a
+  failure and `retry <id> [--stage KEY]` to return a failed card to pending.
+- Events `task_block` and `task_unblock` are no longer emitted; a failure is `task_fail`.
+
+### Removed
+
+- The blocked card state and stage state from the CLI, list/ready/stats output, SPEC and
+  both READMEs; the block and unblock commands; their events.
+
+### Tests
+
+- 41 node:test scenarios: the four-state behaviour, fail/retry on plain and staged
+  cards, ready excluding failed cards, stats counting only the four states, and the
+  removal of block/unblock as commands.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

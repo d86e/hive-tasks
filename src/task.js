@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { initialStageFields, isStageReady } from "./stage.js";
 
-export const STATES = ["pending", "claimed", "done", "failed", "blocked"];
+export const STATES = ["pending", "claimed", "done", "failed"];
 export const ROLES = ["coder", "tester", "reviewer", "researcher", "planner", "worker"];
 
 export function slug(title) {

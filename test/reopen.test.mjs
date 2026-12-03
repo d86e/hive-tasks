@@ -21,7 +21,7 @@ function readyIds(dir) {
   return JSON.parse(tasks(dir, ["ready", "--json"]).stdout).map((task) => task.id);
 }
 
-test("reopen returns every stored state to pending", () => {
+test("reopen returns claimed, done and failed cards to pending", () => {
   const dir = makeRepo();
 
   const claimed = add(dir, ["--title", "claimed card"]);
@@ -35,10 +35,7 @@ test("reopen returns every stored state to pending", () => {
   tasks(dir, ["claim", failed, "--agent", "a"]);
   assert.equal(tasks(dir, ["fail", failed, "--reason", "boom"]).status, 0);
 
-  const blocked = add(dir, ["--title", "blocked card"]);
-  assert.equal(tasks(dir, ["block", blocked, "--reason", "hold"]).status, 0);
-
-  for (const id of [claimed, done, failed, blocked]) {
+  for (const id of [claimed, done, failed]) {
     const reopened = tasks(dir, ["reopen", id, "--reason", "rework"]);
     assert.equal(reopened.status, 0, reopened.stderr + reopened.stdout);
     const card = byId(dir, id);
@@ -53,7 +50,6 @@ test("reopen returns every stored state to pending", () => {
   assert.equal(byId(dir, claimed).attempt, 2);
   assert.equal(byId(dir, done).attempt, 2);
   assert.equal(byId(dir, failed).attempt, 2);
-  assert.equal(byId(dir, blocked).attempt, 1);
 });
 
 test("reopening a pending card is a no-op and stays idempotent", () => {

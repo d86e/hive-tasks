@@ -74,10 +74,9 @@ token-tests-ba66                  pending  tester     token 测试
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放租约、记录 resultCommit；带阶段的卡会打开下一阶段；--verify 先跑当前阶段的验收 |
 | plan --file plan.json | 一次事务创建整棵依赖树 |
 | fail <id> --reason R | 失败是数据：attempt 保留；阶段有已 done 的 onFail 目标时改为回退 |
-| retry <id> [--stage KEY] | failed 或 blocked 回到 pending（或把链复位到 KEY） |
-| block <id> --reason R / unblock <id> | 挂起而不丢卡 |
+| retry <id> [--stage KEY] | failed 回到 pending（或把链复位到 KEY） |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约；带阶段的卡复位到 KEY（默认第一阶段） |
-| rm <id> [--force] [--json] | 删除 pending/failed/blocked/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放租约再删 |
+| rm <id> [--force] [--json] | 删除 pending/failed/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放租约再删 |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
 
@@ -135,7 +134,7 @@ hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it f
 $ hive-tasks rm working-card-9f8e --force     # 先释放认领时的租约，再删除
 ~~~
 
-pending、failed、blocked、done 的卡都可以删。claimed 的卡是**故意保护**的：要加
+pending、failed、done 的卡都可以删。claimed 的卡是**故意保护**的：要加
 --force 才删，并且会先释放这次认领持有的 hive 租约，不会留下孤儿租约。未知 id 退出码
 为 2；第二次删除会报 "no such task"，不会静默成功。
 

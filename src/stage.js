@@ -5,11 +5,11 @@
  * null, and every legacy path behaves exactly as it did in 1.3.0.
  *
  * A stage stores its configuration (key, role, acceptance, onFail) plus its
- * runtime state (pending, claimed, done, failed, blocked). The card records
+ * runtime state (pending, claimed, done, failed). The card records
  * the current stage and its state in stage / stageState.
  */
 
-export const STAGE_STATES = ["pending", "claimed", "done", "failed", "blocked"];
+export const STAGE_STATES = ["pending", "claimed", "done", "failed"];
 export const STAGE_KEY_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
 export function isStaged(task) {
@@ -149,7 +149,7 @@ export function stageView(task) {
   };
 }
 
-/** Set the current stage's runtime state (claim, lease revert, unblock). */
+/** Set the current stage's runtime state (claim, lease revert, retry). */
 export function stageStatePatch(task, state) {
   if (!isStaged(task)) return {};
   const index = stageIndex(task, task.stage);
@@ -183,7 +183,7 @@ export function advanceStage(task) {
 }
 
 /**
- * Fail or block the current stage. When the stage names an onFail target that
+ * Fail the current stage. When the stage names an onFail target that
  * is already done, the chain rewinds to it (target pending, later stages
  * pending, attempt + 1) and the card stays runnable. Otherwise the whole card
  * takes the failure state.

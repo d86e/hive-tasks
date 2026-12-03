@@ -1,6 +1,6 @@
 # hive-tasks protocol
 
-Status: implemented, 1.4.0. Protocol version v1 (card blobs keep `v: 1`).
+Status: implemented, 1.6.0. Protocol version v1 (card blobs keep `v: 1`).
 
 ## 1. Scope
 
@@ -91,7 +91,7 @@ Implementation sketch (plumbing, no working tree involved):
 | owner | agent id while claimed |
 | attempt | incremented on every claim and every reopen, and on an onFail rewind; used to stop retry loops |
 | verdict | pass or fail, copied from the hive verdict when the card itself is done |
-| reason | why the card is in its current state: the text passed to fail, block or reopen, or "test failed: ..." after a review reflow |
+| reason | why the card is in its current state: the text passed to fail or reopen, or "test failed: ..." after a review reflow |
 | reviewOf | id of the card this review card tests; the id is also added to after, so the review is ready only when its upstream is done |
 | tags | free labels; "fix" is special (see mode) |
 | acceptance | optional shell command; used by done --verify when the card has no stages |
@@ -99,7 +99,7 @@ Implementation sketch (plumbing, no working tree involved):
 | resultCommit | the commit recorded when the card or its current stage was finished |
 | stages | optional ordered stage chain. Absent or [] means a card without stages |
 | stage | current stage key, or null for a card without stages |
-| stageState | state of the current stage: pending, claimed, done, failed, blocked; null for a card without stages |
+| stageState | state of the current stage: pending, claimed, done, failed; null for a card without stages |
 
 Fields at the end are only stored when the card has stages. A card created without
 `--stage`/`--stages` has exactly the 1.3.0 blob: `stages`, `stage` and
@@ -113,7 +113,7 @@ Fields at the end are only stored when the card has stages. A card created witho
   role: coder          # any string, not enumerated
   acceptance: "npm test"   # optional, used by done --verify at this stage
   onFail: code          # optional, the key to rewind to when this stage fails
-  state: pending        # runtime: pending | claimed | done | failed | blocked
+  state: pending        # runtime: pending | claimed | done | failed
 ```
 
 | Field | Meaning |
@@ -121,7 +121,7 @@ Fields at the end are only stored when the card has stages. A card created witho
 | key | unique and stable inside the card; the stage identifier |
 | role | free-form role name; resolved to an adapter/model/prompt by the dispatcher (section 7) |
 | acceptance | optional command; done --verify runs the current stage's command before it advances |
-| onFail | optional key of an earlier stage. When this stage fails or is blocked and that target is done, the chain rewinds to it instead of failing the card |
+| onFail | optional key of an earlier stage. When this stage fails and that target is done, the chain rewinds to it instead of failing the card |
 | state | runtime stage state, maintained by every transition |
 
 Stage state and card state move together for the current stage: a claimed stage means
@@ -133,13 +133,11 @@ Once a non-final stage is done the card returns to pending while the next stage 
 ```
                         claim
       pending ─────────────────────▶ claimed
-         ▲                            │ │ │
-         │                            │ │ └── block ─▶ blocked
+         ▲                            │ │
          │                            │ └──── fail ──▶ failed
          │                            └───── done ───▶ done
          │
-         ├── retry   (failed, blocked)
-         ├── unblock (blocked)
+         ├── retry   (failed)
          └── reopen  (every stored state)
 ```
 
@@ -152,7 +150,7 @@ card reopen always resets the chain (default first stage, --stage KEY selects an
 including a card that is currently pending.
 
 `rm` is the only destructive command: it removes the card's blob from the task tree in
-one CAS. pending, failed, blocked and done cards are deletable. A claimed card is refused
+one CAS. pending, failed and done cards are deletable. A claimed card is refused
 (exit 2, with a hint to release or reopen it) unless --force is given; --force releases
 exactly that claim's hive leases and then deletes the card, so a forced delete cannot
 strand a lease. Deleting a card is not idempotent: an unknown id is exit 2, and a second
@@ -164,17 +162,12 @@ now have a missing dependency, which the ready computation reports as a data err
 | pending | claim | claimed | CAS winner; attempt + 1 |
 | claimed | done | done | releases leases; records resultCommit and verdict |
 | claimed | fail | failed | releases leases; attempt kept |
-| claimed | block | blocked | releases leases |
 | claimed | reopen | pending | releases leases; attempt + 1 |
 | done | reopen | pending | attempt + 1; clears resultCommit and verdict |
 | failed | retry | pending | attempt kept |
 | failed | reopen | pending | attempt + 1 |
-| blocked | unblock | pending | attempt kept |
-| blocked | retry | pending | attempt kept |
-| blocked | reopen | pending | attempt + 1 |
 | pending | reopen | pending | no-op (exit 0) |
-| any stored state | block | blocked | block accepts any state |
-| pending/failed/blocked/done | rm | deleted | removes the blob in one CAS |
+| pending/failed/done | rm | deleted | removes the blob in one CAS |
 | claimed | rm --force | deleted | releases the claim's leases, then removes the blob |
 
 - pending: exists, dependencies not satisfied (or no capacity to run it).
@@ -182,9 +175,8 @@ now have a missing dependency, which the ready computation reports as a data err
 - claimed: a dispatcher claimed it; owner and attempt are set.
 - done: owner finished and (optionally) a verdict was recorded.
 - failed: the run failed; retry moves it back to pending with attempt preserved.
-- blocked: cannot proceed (conflict, missing dependency, manual hold).
 
-Stored states are pending, claimed, done, failed, blocked. ready is always computed.
+Stored states are pending, claimed, done, failed. ready is always computed.
 
 A claimed card carries claimedUntil. Once that time passes the card is **reclaimable**:
 claim may take it over exactly as if it were pending, incrementing attempt. This is how
@@ -230,12 +222,12 @@ Rules:
    (pending, owner cleared, leases released) and keeps the card pending. The last stage
    finishes the card (state done, stageState done). done returns `nextStage` (null when
    the chain is complete).
-3. **Fail stops or rewinds.** fail/block mark the current stage failed/blocked. If the
-   stage has onFail and that target stage is done, the chain rewinds: the target and all
-   later stages become pending, the current stage stays failed/blocked as history, the
-   card becomes pending and ready again, and attempt is incremented. Without a usable
-   onFail target the whole card becomes failed/blocked, exactly as before.
-4. **Retry and reopen reset stages.** retry resets the failed/blocked stage (or the
+3. **Fail stops or rewinds.** fail marks the current stage failed. If the stage has
+   onFail and that target stage is done, the chain rewinds: the target and all later
+   stages become pending, the current stage stays failed as history, the card becomes
+   pending and ready again, and attempt is incremented. Without a usable onFail target
+   the whole card becomes failed, exactly as before.
+4. **Retry and reopen reset stages.** retry resets the failed stage (or the
    --stage target) to pending and keeps earlier done stages; reopen resets to the target
    (default the first stage) and increments attempt.
 5. **Acceptance is per stage.** done --verify runs the current stage acceptance, falling
@@ -250,13 +242,8 @@ Rules:
 | claimed / claimed | done (last stage) | done / done | stage done; card done; resultCommit/verdict recorded |
 | claimed / claimed | fail, onFail target done | pending / pending at target | stage failed; target..end pending; attempt + 1; card ready again |
 | claimed / claimed | fail, no usable onFail | failed / failed | whole card failed; stage failed |
-| claimed / claimed | block, onFail target done | pending / pending at target | stage blocked; target..end pending; attempt + 1 |
-| claimed / claimed | block, no usable onFail | blocked / blocked | whole card blocked |
 | failed / failed | retry [--stage KEY] | pending / pending at KEY | KEY..end reset to pending, attempt kept |
-| blocked / blocked | unblock | pending / pending at current | current stage pending, attempt kept |
-| blocked / blocked | retry [--stage KEY] | pending / pending at KEY | KEY..end reset to pending, attempt kept |
 | any / any | reopen [--stage KEY] | pending / pending at KEY | KEY..end reset (default first), attempt + 1, leases released |
-| any / any | block | blocked / blocked or rewind | block accepts any state |
 
 ## 5. Ready computation
 
@@ -292,8 +279,6 @@ see the same order; the claim CAS still gives exactly one winner per card.
     hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]
     hive-tasks fail <id> --reason R
     hive-tasks retry <id> [--stage KEY]
-    hive-tasks block <id> --reason R
-    hive-tasks unblock <id>
     hive-tasks reopen <id> [--reason R] [--stage KEY]
     hive-tasks rm <id> [--force] [--json]
 
@@ -316,11 +301,11 @@ held leases behind when the card CAS loses. Reverting the card is another CAS we
 no state leaks. A staged card reverts its stageState to pending together with the card.
 
 done releases the leases and records the verdict (or opens the next stage). fail releases
-the leases and keeps the attempt counter. retry accepts failed or blocked and returns the
-card to pending (or resets the chain to a stage). block accepts any state; unblock
-accepts blocked. reopen accepts every stored state, returns the card to pending and
-releases a claimed card's leases (section 4). add --review-of links a review card to its
-upstream (section 4.1). rm deletes pending, failed, blocked and done cards, and refuses a
+the leases and keeps the attempt counter. retry accepts failed cards and returns the card
+to pending (or resets the chain to a stage). reopen accepts every stored state, returns
+the card to pending and releases a claimed card's leases (section 4). add --review-of
+links a review card to its upstream (section 4.1). rm deletes pending, failed and done
+cards, and refuses a
 claimed card (exit 2) unless --force, which releases the claim's leases first; it prints
 the deleted card (with `deleted: true`) under --json.
 
@@ -367,9 +352,9 @@ Each command appends one line to .hive/events.jsonl:
 { "ts": "...", "actor": "worker-3", "kind": "task_claim", "task": "auth-token-a1b2", "attempt": 1 }
 ```
 
-kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block,
-task_unblock, task_renew, task_plan, task_delete, reopen, review_failed, stage_done,
-stage_failed, stage_advanced, stage_rewound.
+kinds: task_add, task_claim, task_done, task_fail, task_retry, task_renew, task_plan,
+task_delete, reopen, review_failed, stage_done, stage_failed, stage_advanced,
+stage_rewound.
 
 `task_delete` records the removed card: it carries both `task` and `id` (the card id),
 `state` (the state the card had when it was deleted) and `actor`.

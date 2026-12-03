@@ -74,10 +74,9 @@ token-tests-ba66                  pending  tester     token tests
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release leases, record resultCommit; on a staged card it opens the next stage; --verify runs the current stage acceptance first |
 | plan --file plan.json | create a whole dependency tree in one transaction |
 | fail <id> --reason R | failure is data: attempt stays; a stage with a done onFail target rewinds instead |
-| retry <id> [--stage KEY] | failed or blocked back to pending (or reset a chain to KEY) |
-| block <id> --reason R / unblock <id> | park a card without losing it |
+| retry <id> [--stage KEY] | failed back to pending (or reset a chain to KEY) |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases; a staged card resets to KEY (default the first stage) |
-| rm <id> [--force] [--json] | delete a pending/failed/blocked/done card; a claimed card is refused (exit 2) unless --force, which releases its leases first |
+| rm <id> [--force] [--json] | delete a pending/failed/done card; a claimed card is refused (exit 2) unless --force, which releases its leases first |
 
 Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
 
@@ -139,7 +138,7 @@ hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it f
 $ hive-tasks rm working-card-9f8e --force     # releases the claim's leases, then deletes
 ~~~
 
-pending, failed, blocked and done cards are deletable. A claimed card is protected on
+pending, failed and done cards are deletable. A claimed card is protected on
 purpose: delete it with --force, which releases exactly that claim's hive leases first, so
 no lease is stranded. An unknown id is exit 2, and a second delete reports "no such task"
 instead of pretending to succeed.
@@ -203,7 +202,7 @@ created without stages keep the old single-implicit-stage behaviour, stored blob
 
 ## Role resolution
 
-A role is a free string, never an enum, so resolving one must never block a card. show
+A role is a free string, never an enum, so resolving one must never refuse a card. show
 prints where the role came from:
 
 ~~~bash

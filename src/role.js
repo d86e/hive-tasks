@@ -9,7 +9,7 @@ import path from "node:path";
  *   2. default   the name is one of the built-in roles (adapter dsh, model null,
  *                prompt from .hive/roles/<name>.md when that file exists)
  *   3. synthetic a generated generic contract for any other name, so a card is
- *                never blocked because the team has no role config for it
+ *                never refused because the team has no role config for it
  *
  * The returned object shape is stable and is what the runner/supervisor should
  * consume:

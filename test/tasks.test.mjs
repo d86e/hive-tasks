@@ -100,13 +100,43 @@ test("fail keeps the attempt counter and retry returns it to pending", () => {
   assert.equal(task.attempt, 1);
 });
 
-test("block and unblock", () => {
+test("block and unblock are gone; fail is the only failure path", () => {
   const dir = makeRepo();
   const id = add(dir, ["--title", "work"]);
-  assert.equal(tasks(dir, ["block", id, "--reason", "waiting on schema"]).status, 0);
-  assert.equal(list(dir)[0].state, "blocked");
-  assert.equal(tasks(dir, ["unblock", id]).status, 0);
+
+  for (const args of [["block", id, "--reason", "hold"], ["unblock", id]]) {
+    const removed = tasks(dir, args);
+    assert.equal(removed.status, 2, args[0] + " must no longer be a command");
+    assert.match(removed.stderr, /unknown command/);
+  }
   assert.equal(list(dir)[0].state, "pending");
+
+  assert.equal(tasks(dir, ["claim", id, "--agent", "a"]).status, 0);
+  assert.equal(tasks(dir, ["fail", id, "--reason", "boom"]).status, 0);
+  assert.equal(list(dir)[0].state, "failed");
+  assert.equal(tasks(dir, ["retry", id]).status, 0);
+  assert.equal(list(dir)[0].state, "pending");
+});
+
+test("stats and ready only know the four states", () => {
+  const dir = makeRepo();
+  const pending = add(dir, ["--title", "pending"]);
+  const claimed = add(dir, ["--title", "claimed"]);
+  const done = add(dir, ["--title", "done"]);
+  const failed = add(dir, ["--title", "failed"]);
+
+  assert.equal(tasks(dir, ["claim", claimed, "--agent", "a"]).status, 0);
+  assert.equal(tasks(dir, ["claim", done, "--agent", "a"]).status, 0);
+  assert.equal(tasks(dir, ["done", done]).status, 0);
+  assert.equal(tasks(dir, ["claim", failed, "--agent", "a"]).status, 0);
+  assert.equal(tasks(dir, ["fail", failed, "--reason", "boom"]).status, 0);
+
+  const stats = JSON.parse(tasks(dir, ["stats", "--json"]).stdout);
+  assert.deepEqual(stats.byState, { pending: 1, claimed: 1, done: 1, failed: 1 });
+  assert.deepEqual(Object.keys(stats.byState).sort(), ["claimed", "done", "failed", "pending"]);
+
+  const ready = JSON.parse(tasks(dir, ["ready", "--json"]).stdout);
+  assert.deepEqual(ready.map((task) => task.id), [pending]);
 });
 
 test("ready orders by priority then age, and next picks the first", () => {

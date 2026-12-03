@@ -24,19 +24,17 @@ function byId(dir, id) {
   return list(dir).find((task) => task.id === id);
 }
 
-test("rm deletes pending, done, failed and blocked cards and removes their blobs", () => {
+test("rm deletes pending, done and failed cards and removes their blobs", () => {
   const dir = makeRepo();
   const pending = add(dir, ["--title", "pending card"]);
   const done = add(dir, ["--title", "done card"]);
   const failed = add(dir, ["--title", "failed card"]);
-  const blocked = add(dir, ["--title", "blocked card"]);
 
   for (const id of [done, failed]) assert.equal(tasks(dir, ["claim", id, "--agent", "a"]).status, 0);
   assert.equal(tasks(dir, ["done", done]).status, 0);
   assert.equal(tasks(dir, ["fail", failed, "--reason", "boom"]).status, 0);
-  assert.equal(tasks(dir, ["block", blocked, "--reason", "hold"]).status, 0);
 
-  for (const [id, state] of [[pending, "pending"], [done, "done"], [failed, "failed"], [blocked, "blocked"]]) {
+  for (const [id, state] of [[pending, "pending"], [done, "done"], [failed, "failed"]]) {
     const removed = tasks(dir, ["rm", id, "--agent", "cleaner"]);
     assert.equal(removed.status, 0, removed.stderr);
     assert.match(removed.stdout, new RegExp("\\[" + state + "\\]"));
