@@ -24,6 +24,10 @@ All notable changes to this project are documented here. The format follows
   release, the task_delete event, unknown ids, the non-idempotent second delete and
   --json output.
 
+### Published
+
+- npm: `hive-tasks@1.5.0` on 2026-12-04.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
