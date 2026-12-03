@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format follows
   cards, ready excluding failed cards, stats counting only the four states, and the
   removal of block/unblock as commands.
 
+### Published
+
+- npm: `hive-tasks@1.6.0` on 2026-12-04.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added
