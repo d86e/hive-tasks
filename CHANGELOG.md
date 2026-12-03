@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-04
+
+### Added
+
+- reopen <id> [--reason R] [--agent A]: every stored state (pending, claimed, done,
+  failed, blocked) can go back to pending. The command clears owner, claimedUntil,
+  resultCommit and verdict, keeps attempt and increments it, records reason (default
+  "reopened") and appends a reopen event. Reopening a claimed card releases its hive
+  leases; reopening a pending card is a no-op, so the command is idempotent.
+- Review cards: add --review-of <cardId> stores reviewOf and adds the upstream id to
+  after, so the review is ready only when the upstream is done. When a review card
+  fails and its upstream is done, the upstream is reopened in the same tree write
+  (attempt + 1, reason "test failed: <reason summary>") and the events record reopen
+  (via review_failed) and review_failed. A passed review does not touch the upstream.
+- list --json keeps reviewOf; show prints review-of.
+
+### Changed
+
+- No stored state is a one-way door any more: done and claimed gain reopen instead of
+  relying on the block/unblock detour.
+
+### Tests
+
+- 24 node:test scenarios. test/reopen.test.mjs covers reopening every state, lease
+  release, attempt counting, idempotence, missing ids, review reflow and no-reflow.
+
 ## [1.2.1] - 2026-12-04
 
 ### Fixed
@@ -59,5 +85,6 @@ All notable changes to this project are documented here. The format follows
 - SPEC.md and RFC-0001 (why one tree, why the queue is derived).
 - 9 node:test scenarios, including two concurrent claims.
 
+[1.3.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.3.0
 [1.1.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.1.0
 [1.0.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.0.0

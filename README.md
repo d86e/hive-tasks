@@ -64,7 +64,7 @@ token-tests-ba66                  pending  tester     token tests
 
 | Command | Effect |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--priority N] | create a card |
+| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] | create a card; --review-of links it to the card it tests |
 | list [--state S] [--role R] [--json] | every card |
 | ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
 | next [--role R] | the single best candidate |
@@ -75,6 +75,7 @@ token-tests-ba66                  pending  tester     token tests
 | fail <id> --reason R | failure is data: attempt stays |
 | retry <id> | failed or blocked back to pending |
 | block <id> --reason R / unblock <id> | park a card without losing it |
+| reopen <id> [--reason R] [--agent A] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases |
 
 Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
 
@@ -136,6 +137,19 @@ $ hive-tasks done auth-takes-an-object-dea2               # records resultCommit
 
 When hive mode is freeze, ready returns only cards tagged fix, so the hotfix can run while
 the pipeline is red. Everything else waits.
+
+## Review cards
+
+A review card tests another card. Link it when you create it:
+
+~~~bash
+$ hive-tasks add --title "review auth" --role reviewer --review-of auth-takes-an-object-dea2
+~~~
+
+reviewOf is stored, and the upstream id is added to after, so the review only becomes
+ready once the implementation is done. When the review fails, the upstream card is
+reopened automatically (attempt + 1, reason "test failed: ...") while the review card
+becomes failed and can be retried. A passing review leaves the upstream alone.
 
 ## Works with
 

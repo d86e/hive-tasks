@@ -20,7 +20,7 @@ export function now() {
   return new Date().toISOString();
 }
 
-export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance }) {
+export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf }) {
   if (!title || !title.trim()) throw new Error("title is required");
   const time = now();
   return {
@@ -41,6 +41,7 @@ export function create({ title, goal, role, scope, after, priority, createdBy, t
     resultCommit: null,
     verdict: null,
     reason: null,
+    reviewOf: reviewOf || null,
     createdBy: createdBy || "unknown",
     createdAt: time,
     updatedAt: time,
@@ -79,4 +80,19 @@ export function order(a, b) {
 export function transition(task, next, patch = {}) {
   if (!STATES.includes(next)) throw new Error("unknown state: " + next);
   return { ...task, ...patch, state: next, updatedAt: now() };
+}
+
+/**
+ * Every stored state can be reopened back to pending, so no card is a one-way
+ * door. The old attempt is kept and counted up: the next claim is a new try.
+ */
+export function reopenPatch(task, reason = "reopened") {
+  return {
+    owner: null,
+    claimedUntil: null,
+    resultCommit: null,
+    verdict: null,
+    attempt: (task.attempt || 0) + 1,
+    reason,
+  };
 }

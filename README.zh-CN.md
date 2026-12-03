@@ -64,7 +64,7 @@ token-tests-ba66                  pending  tester     token 测试
 
 | 命令 | 效果 |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--priority N] | 建卡 |
+| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] | 建卡；--review-of 挂到它要评审的卡上 |
 | list [--state S] [--role R] [--json] | 所有卡 |
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 卡，按优先级、再按时间排序 |
 | next [--role R] | 只给最优的那一张 |
@@ -75,6 +75,7 @@ token-tests-ba66                  pending  tester     token 测试
 | fail <id> --reason R | 失败是数据：attempt 保留 |
 | retry <id> | failed 或 blocked 回到 pending |
 | block <id> --reason R / unblock <id> | 挂起而不丢卡 |
+| reopen <id> [--reason R] [--agent A] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约 |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
 
@@ -130,6 +131,18 @@ $ hive-tasks done auth-takes-an-object-dea2               # 只记录 resultComm
 ~~~
 
 hive 处于 freeze 模式时，ready 只返回带 fix 标签的卡，让热修能跑、其余等待。
+
+## 评审回流（review-of）
+
+评审卡可以指向它要测的卡：
+
+~~~bash
+$ hive-tasks add --title "评审 auth" --role reviewer --review-of auth-takes-an-object-dea2
+~~~
+
+reviewOf 会存进卡里，同时把上游 id 补进 after——实现 done 之前评审卡不会 ready。评审
+失败时上游卡自动重开（attempt + 1，reason "test failed: ..."），评审卡自己变 failed，
+可以 retry；评审通过则不动上游。
 
 ## 和谁配合
 

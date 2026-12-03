@@ -1,6 +1,6 @@
 {
   "name": "hive-tasks",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Task cards for agent teams: one git tree behind one ref, with a state machine, dependencies and hive leases.",
   "type": "module",
   "bin": {

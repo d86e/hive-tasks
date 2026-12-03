@@ -4,7 +4,7 @@ import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { listRaw, mutate, readTask } from "./store.js";
-import { create, isReady, isReclaimable, order, transition } from "./task.js";
+import { create, isReady, isReclaimable, order, reopenPatch, transition } from "./task.js";
 import { addVerdict, claimLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
 import { append } from "./events.js";
 
@@ -15,8 +15,8 @@ const USAGE = [
   "",
   "USAGE",
   "  hive-tasks init                                  create .hive/ and the AGENTS.md section",
-  "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--tag T] [--priority N]",
-  "                    [--goal G] [--acceptance CMD]",
+  "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--review-of ID]",
+  "                    [--tag T] [--priority N] [--goal G] [--acceptance CMD]",
   "  hive-tasks list [--json] [--state S] [--role R]",
   "  hive-tasks show <id> [--json]",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
@@ -28,6 +28,7 @@ const USAGE = [
   "  hive-tasks fail <id> --reason R",
   "  hive-tasks retry <id>",
   "  hive-tasks block <id> --reason R | unblock <id>",
+  "  hive-tasks reopen <id> [--reason R] [--agent A]   any state back to pending, attempt+1",
   "",
   "ENVIRONMENT",
   "  HIVE_AGENT=name   identity used for claims",
@@ -45,13 +46,14 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], after: [], tags: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null };
+  const out = { args: [], scopes: [], after: [], tags: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, reviewOf: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
     else if (arg === "--force") out.force = true;
     else if (arg === "--scope") out.scopes.push(value(argv, i++, arg));
     else if (arg === "--after") out.after.push(value(argv, i++, arg));
+    else if (arg === "--review-of") out.reviewOf = value(argv, i++, arg);
     else if (arg === "--tag") out.tags.push(value(argv, i++, arg));
     else if (arg === "--acceptance") out.acceptance = value(argv, i++, arg);
     else if (arg === "--verify") out.verify = true;
@@ -77,6 +79,19 @@ function identity(repo, explicit) {
   const name = explicit || process.env.HIVE_AGENT || git(["config", "--get", "hive.agent"], { cwd: repo.top, allowFail: true }).stdout.trim();
   if (!name) fail("an identity is required (--agent, HIVE_AGENT, or git config hive.agent)", 2);
   return name;
+}
+
+const SUMMARY_MAX = 120;
+
+/** One-line reason summary stored on the card that is reopened by a failed review. */
+function summarize(text) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  return flat.length > SUMMARY_MAX ? flat.slice(0, SUMMARY_MAX - 1) + "…" : flat;
+}
+
+function reviewFailureReason(reason) {
+  const detail = summarize(reason);
+  return detail ? "test failed: " + detail : "test failed";
 }
 
 function board(repo) {
@@ -111,6 +126,7 @@ function printTask(task, json) {
   process.stdout.write(indent + "role: " + task.role + "   owner: " + (task.owner || "-") + "   attempt: " + task.attempt + "\n");
   if (task.scope.length) process.stdout.write(indent + "scope: " + task.scope.join(", ") + "\n");
   if (task.after.length) process.stdout.write(indent + "after: " + task.after.join(", ") + "\n");
+  if (task.reviewOf) process.stdout.write(indent + "review-of: " + task.reviewOf + "\n");
   if (task.goal) process.stdout.write(indent + "goal: " + task.goal + "\n");
 }
 
@@ -188,17 +204,60 @@ function run(argv) {
     return;
   }
 
+  if (command === "reopen") {
+    const id = options.args[0];
+    if (!id) fail("reopen needs a task id", 2);
+    const agent = options.agent || process.env.HIVE_AGENT || "unknown";
+    const reason = options.reason || "reopened";
+    const current = readTask(repo, id);
+    if (!current) fail("no such task: " + id, 2);
+
+    // Idempotent: a card that is already pending is left untouched.
+    if (current.state === "pending") {
+      append(repo, { actor: agent, kind: "reopen", task: id, reason, noop: true });
+      return printTask(current, options.json);
+    }
+
+    let previous = null;
+    let reopened = null;
+    const result = mutate(repo, (tasks) => {
+      previous = null;
+      reopened = null;
+      const task = byId(tasks).get(id);
+      if (!task) throw new Error("no such task: " + id);
+      if (task.state === "pending") return null;
+      previous = task;
+      reopened = transition(task, "pending", reopenPatch(task, reason));
+      return tasks.map((entry) => (entry.id === id ? reopened : entry));
+    });
+    if (!result.ok) fail("could not reopen " + id);
+
+    if (!reopened) {
+      append(repo, { actor: agent, kind: "reopen", task: id, reason, noop: true });
+      return printTask(readTask(repo, id), options.json);
+    }
+
+    // A claimed card may still hold hive leases; release exactly the claim we reset.
+    if (previous.state === "claimed") releaseLeases(repo, { paths: previous.scope, agent: previous.owner || agent });
+    append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt });
+    return printTask(reopened, options.json);
+  }
+
   if (command === "add") {
     if (!options.title) fail("--title is required", 2);
+    if (options.reviewOf && !readTask(repo, options.reviewOf)) fail("no such task: " + options.reviewOf, 2);
+    const after = [...options.after];
+    if (options.reviewOf && !after.includes(options.reviewOf)) after.push(options.reviewOf);
     const task = create({
       title: options.title,
       goal: options.goal,
       role: options.role,
       scope: options.scopes,
-      after: options.after,
+      after,
       priority: options.priority,
       tags: options.tags,
       acceptance: options.acceptance || "",
+      reviewOf: options.reviewOf,
       createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
     });
     const result = mutate(repo, (tasks) => {
@@ -322,7 +381,28 @@ function run(argv) {
       claimedUntil: null,
     };
 
-    const result = mutate(repo, (tasks) => tasks.map((entry) => (entry.id === id ? transition(entry, targetState, patch) : entry)));
+    // A review card that fails sends its upstream card back to pending, so a
+    // rejected implementation becomes claimable again with a fresh attempt.
+    const upstreamReason = reviewFailureReason(options.reason);
+    let upstreamReopened = null;
+    const result = mutate(repo, (tasks) => {
+      const map = byId(tasks);
+      const task = map.get(id);
+      if (!task) throw new Error("no such task: " + id);
+      const next = transition(task, targetState, patch);
+      upstreamReopened = null;
+      if (command === "fail" && task.reviewOf) {
+        const upstream = map.get(task.reviewOf);
+        if (upstream && upstream.state === "done") {
+          upstreamReopened = transition(upstream, "pending", reopenPatch(upstream, upstreamReason));
+        }
+      }
+      return tasks.map((entry) => {
+        if (entry.id === id) return next;
+        if (upstreamReopened && entry.id === upstreamReopened.id) return upstreamReopened;
+        return entry;
+      });
+    });
     if (!result.ok) fail("could not update " + id);
 
     if (current.state === "claimed") releaseLeases(repo, { paths: current.scope, agent: current.owner || agent });
@@ -331,6 +411,12 @@ function run(argv) {
     }
     publishPresence(repo, { agent, task: current, state: targetState === "done" ? "idle" : "working", files: [] });
     append(repo, { actor: agent, kind: "task_" + command, task: id, reason: options.reason || undefined });
+    if (command === "fail" && current.reviewOf) {
+      if (upstreamReopened) {
+        append(repo, { actor: agent, kind: "reopen", task: upstreamReopened.id, from: "done", reason: upstreamReason, attempt: upstreamReopened.attempt, via: "review_failed" });
+      }
+      append(repo, { actor: agent, kind: "review_failed", task: id, reviewOf: current.reviewOf, reopened: Boolean(upstreamReopened), reason: options.reason || undefined });
+    }
     return printTask(readTask(repo, id), options.json);
   }
 

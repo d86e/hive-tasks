@@ -67,6 +67,8 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
   "claimedUntil": null,
   "resultCommit": null,
   "verdict": null,
+  "reason": null,
+  "reviewOf": null,
   "createdBy": "queen",
   "createdAt": "2026-12-03T15:00:00.000Z",
   "updatedAt": "2026-12-03T15:00:00.000Z"
@@ -81,8 +83,10 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 | after | ids that must be done before this becomes ready |
 | state | see below |
 | owner | agent id while claimed |
-| attempt | incremented on every claim; used to stop retry loops |
+| attempt | incremented on every claim and every reopen; used to stop retry loops |
 | verdict | pass or fail, copied from the hive verdict when done |
+| reason | why the card is in its current state: the text passed to fail, block or reopen, or "test failed: ..." after a review reflow |
+| reviewOf | id of the card this review card tests; the id is also added to after, so the review is ready only when its upstream is done |
 | tags | free labels; "fix" is special (see mode) |
 | acceptance | optional shell command; only run by done --verify |
 | claimedUntil | expiry of the current claim; a claimed card past it is reclaimable |
@@ -91,14 +95,39 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 ## 4. State machine
 
 ```
-            (dependencies done)
-  pending ------------------------> ready
-     ^                               | claim
-     | retry                         v
-   failed <--------- claimed ----> done
-     ^                |
-     +--- blocked <---+  (timeout, conflict, manual)
+                        claim
+      pending ─────────────────────▶ claimed
+         ▲                            │ │ │
+         │                            │ │ └── block ─▶ blocked
+         │                            │ └──── fail ──▶ failed
+         │                            └───── done ───▶ done
+         │
+         ├── retry   (failed, blocked)
+         ├── unblock (blocked)
+         └── reopen  (every stored state)
 ```
+
+`reopen` is the universal escape hatch: no stored state is a one-way door. It moves the
+card back to pending, clears owner, claimedUntil, resultCommit and verdict, keeps attempt
+and increments it, records reason (default "reopened") and writes a reopen event.
+Reopening a pending card is a no-op (exit 0) and does not change attempt. Reopening a
+claimed card releases its hive leases, so no orphan lease is left behind.
+
+| From | Command | To | Effect |
+| --- | --- | --- | --- |
+| pending | claim | claimed | CAS winner; attempt + 1 |
+| claimed | done | done | releases leases; records resultCommit and verdict |
+| claimed | fail | failed | releases leases; attempt kept |
+| claimed | block | blocked | releases leases |
+| claimed | reopen | pending | releases leases; attempt + 1 |
+| done | reopen | pending | attempt + 1; clears resultCommit and verdict |
+| failed | retry | pending | attempt kept |
+| failed | reopen | pending | attempt + 1 |
+| blocked | unblock | pending | attempt kept |
+| blocked | retry | pending | attempt kept |
+| blocked | reopen | pending | attempt + 1 |
+| pending | reopen | pending | no-op (exit 0) |
+| any stored state | block | blocked | block accepts any state |
 
 - pending: exists, dependencies not satisfied (or no capacity to run it).
 - ready: pending with every id in after in state done. Computed, never stored.
@@ -116,6 +145,29 @@ a crashed or starved agent is recovered without an operator.
 Every transition is a compare-and-swap on the task ref: read the blob, verify the
 current state, write the new blob with the ref's current sha as the expected value.
 Two claimants therefore cannot both win.
+
+### 4.1 Review cards (review-of)
+
+A review card names the card it tests:
+
+```bash
+hive-tasks add --title "review auth" --role reviewer --review-of <upstream-id>
+```
+
+The CLI stores reviewOf and adds the upstream id to after when it is not there yet, so
+the review card becomes ready only once the upstream is done.
+
+When the review card fails:
+
+1. if the upstream exists and is done, it is reopened (state pending, attempt + 1,
+   reason "test failed: <reason summary>", claimedUntil/resultCommit/verdict cleared) in
+   the same tree write that moves the review card to failed;
+2. the review card itself becomes failed and can be retried;
+3. the events record task_fail, reopen (via review_failed) and review_failed.
+
+When the review card is done the upstream is not touched: passing the review settles it.
+If the upstream is missing or not done, the review still fails and no upstream is
+reopened; review_failed records reopened: false.
 
 ## 5. Ready computation
 
@@ -136,7 +188,7 @@ see the same order; the claim CAS still gives exactly one winner per card.
 ## 6. CLI
 
 ```
-hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G]
+hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G] [--review-of ID]
 hive-tasks list [--json] [--state S] [--role R]
 hive-tasks ready [--json] [--limit N] [--role R]
 hive-tasks next [--role R] [--json]      # the single best candidate, or null
@@ -147,6 +199,7 @@ hive-tasks fail <id> --reason R
 hive-tasks retry <id>
 hive-tasks block <id> --reason R
 hive-tasks unblock <id>
+hive-tasks reopen <id> [--reason R]
 ```
 
 Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
@@ -164,7 +217,9 @@ no state leaks.
 
 done releases the leases and records the verdict. fail releases the leases and keeps the
 attempt counter. retry accepts failed or blocked and returns the card to pending. block
-accepts any state; unblock accepts blocked.
+accepts any state; unblock accepts blocked. reopen accepts every stored state, returns
+the card to pending and releases a claimed card's leases (section 4). add --review-of
+links a review card to its upstream (section 4.1).
 
 ## 7. Events
 
@@ -174,7 +229,11 @@ Each command appends one line to .hive/events.jsonl:
 { "ts": "...", "actor": "worker-3", "kind": "task_claim", "task": "auth-token-a1b2", "attempt": 1 }
 ```
 
-kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block, task_unblock.
+kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block,
+task_unblock, task_renew, task_plan, reopen, review_failed.
+
+A review card that fails appends two extra events: reopen for the upstream card it sends
+back to pending, and review_failed for the review itself (with reviewOf and reopened).
 
 ## 8. Requirements
 
