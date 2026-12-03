@@ -43,6 +43,10 @@ All notable changes to this project are documented here. The format follows
   chain advance, cross-role routing, onFail rewind, reopen --stage, claim gating, legacy
   cards, the three-tier resolveRole fallback, show role source and per-stage acceptance.
 
+### Published
+
+- npm: `hive-tasks@1.4.0` on 2026-12-04.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added
