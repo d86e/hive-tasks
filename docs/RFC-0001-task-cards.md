@@ -43,13 +43,43 @@ A card carries intent (title, goal), entitlement (role), touch surface (scope), 
 Rationale: every field added here is a field the dispatcher must keep in sync. The card
 is a contract, not a plan.
 
-## Decision 3: readiness is computed, not stored
+## Decision 3: one tree, one ref (not one ref per task)
+
+Options considered:
+
+- **A. One ref per task** (refs/hive/v1/task/<id>/__key__). Independent atomicity and a
+  natural listing, but the ref count grows with the backlog, every claim needs two
+  compare-and-swaps (task + lease), and a crash between them leaves an inconsistency.
+- **B. One tree behind one ref** (refs/hive/v1/tasks). A mutation is read-tree, replace
+  one entry, write-tree, update-ref. One CAS, atomic across any number of tasks, one
+  object to push. Claiming serializes on the ref, which is what a queue does.
+- **C. Append-only event files** (.hive/tasks/<id>-<ts>.json). Perfect history, but two
+  agents can both append a claim; there is no atomic winner without a lock. Rejected.
+- **D. SQLite or JSON in the repo.** Merge conflicts, binary blobs, not shareable.
+  Rejected.
+
+Decision: **B**. It is the lightest thing that is still atomic, and it makes
+"claim this card and mark the previous one blocked" a single operation.
+
+Claim order follows from this: CAS the task first (the card is the authority and the CAS
+picks one winner), then claim the hive leases. If a lease is refused, revert the card to
+pending with a reason. Reverting is another CAS we own, so nothing leaks - unlike
+lease-first, where a lost race strands held leases.
+
+Trade-offs accepted:
+
+- every mutation rewrites the whole tree; at a few hundred tasks this is microseconds,
+  and archiving done tasks keeps it there;
+- there is no per-task history. History comes from .hive/events.jsonl, or from turning on
+  reflog for this one ref (git config core.logAllRefUpdates always).
+
+## Decision 4: readiness is computed, not stored
 
 Storing ready invites drift: a dependency finishes and nobody updates the dependent.
 Computing it makes ready a query over after + state, and the state machine only needs
 pending / claimed / done / failed / blocked.
 
-## Decision 4: claim = lease then CAS, with compensation
+## Decision 5: claim = card CAS then leases, with revert
 
 Two resources move when a task is claimed: the paths (hive leases) and the card (task
 ref). The order is:
@@ -61,7 +91,7 @@ ref). The order is:
 The reverse order would mark a task claimed while another agent holds the path, which is
 worse than a few wasted milliseconds of lease.
 
-## Decision 5: failure is data
+## Decision 6: failure is data
 
 A failed run keeps its attempt counter and its reason. retry moves failed -> pending,
 never silently back to ready, so a dispatcher can apply its own policy (max attempts,

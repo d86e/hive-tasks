@@ -16,18 +16,36 @@ It does not start agents, split goals, run tests, or store patches.
 
 ## 2. Namespace
 
-Tasks live beside hive state, under the same leaf rule:
+The whole board is one git tree, behind one ref:
 
 ```
-refs/hive/v1/task/<id>/__key__
+refs/hive/v1/tasks          -> tree
+  <id>                      -> blob (the task JSON)
 ```
 
-<id> is a short slug: lowercase letters, digits and dashes, 4 to 40 characters,
-generated from the title and a random suffix (for example auth-token-a1b2). It is
-immutable once created.
+<id> is the tree entry name: a short slug, lowercase letters, digits and dashes, 4 to
+40 characters, generated from the title and a random suffix (for example
+auth-token-a1b2). It is immutable once created.
 
-The __key__ leaf is required for the same reason as in hive: every ref must be a leaf,
-or a task id could collide with a ref file of the same name.
+Why a tree and not one ref per task:
+
+- a mutation reads the tree, replaces one entry, writes a new tree and moves the ref
+  with compare-and-swap - one atomic operation, and several tasks can change at once;
+- the number of refs stays at one, so for-each-ref and packed-refs do not grow with the
+  backlog;
+- the board pushes and fetches as a single object.
+
+The cost is that all task mutations serialize on one ref: two claims racing means one
+wins and the other retries. For a work queue that is the behavior we want.
+
+Implementation sketch (plumbing, no working tree involved):
+
+```bash
+GIT_INDEX_FILE=tmp git read-tree refs/hive/v1/tasks      # or an empty tree at first
+GIT_INDEX_FILE=tmp git update-index --add --cacheinfo 100644,<blob>,<id>
+GIT_INDEX_FILE=tmp git write-tree                        # new tree
+git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
+```
 
 ## 3. Task blob
 
