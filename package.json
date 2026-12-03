@@ -1,17 +1,45 @@
 {
   "name": "hive-tasks",
-  "version": "0.0.0",
-  "description": "Task cards for agent teams that coordinate through hive-consensus. Design phase.",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Task cards for agent teams: one git tree behind one ref, with a state machine, dependencies and hive leases.",
   "type": "module",
+  "bin": {
+    "hive-tasks": "bin/hive-tasks.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "SPEC.md",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "engines": {
     "node": ">=20"
   },
-  "scripts": {},
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "node scripts/lint.mjs"
+  },
+  "keywords": [
+    "git",
+    "agents",
+    "tasks",
+    "queue",
+    "coordination",
+    "multi-agent",
+    "ai-agents",
+    "git-refs"
+  ],
   "license": "MIT",
   "author": "Tommy <thf85@qq.com>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/d86e/hive-tasks.git"
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/d86e/hive-tasks/issues"
+  },
+  "homepage": "https://github.com/d86e/hive-tasks#readme"
 }

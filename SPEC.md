@@ -139,12 +139,19 @@ hive-tasks unblock <id>
 Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
 dependency missing, mode freeze).
 
-claim is atomic with the hive lease: first claim every scope path through hive, then
-CAS the task. If the task CAS fails (someone else claimed it in between), the leases
-are released again. The reverse order would leave a task marked claimed with no lease.
+claim couples the card with the hive leases, card first:
 
-done releases the leases and records the verdict. fail releases the leases and keeps
-the attempt counter.
+1. CAS the card from pending to claimed (this is what picks the single winner);
+2. claim every scope path as a hive lease, all or nothing;
+3. if a lease is refused, CAS the card back to pending with a reason and exit 2.
+
+Card-first is deliberate: a lost card race costs nothing, while lease-first would leave
+held leases behind when the card CAS loses. Reverting the card is another CAS we own, so
+no state leaks.
+
+done releases the leases and records the verdict. fail releases the leases and keeps the
+attempt counter. retry accepts failed or blocked and returns the card to pending. block
+accepts any state; unblock accepts blocked.
 
 ## 7. Events
 

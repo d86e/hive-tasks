@@ -2,40 +2,107 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-> Status: **design phase**. This repository currently holds the specification and the
-> design record; there is no implementation yet. See [docs/RFC-0001](docs/RFC-0001-task-cards.md).
+[![CI](https://github.com/d86e/hive-tasks/actions/workflows/ci.yml/badge.svg)](https://github.com/d86e/hive-tasks/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A workflow layer for agent teams that already coordinate through
-[hive-consensus](https://github.com/d86e/hive-consensus): task cards with a role, a
-scope, dependencies and a state machine, so a dispatcher can answer three questions
-without guessing.
+**When several agents share a repository, "what is left to do, in what order, and who is doing it" lives in a chat prompt and dies with the session. hive-tasks makes it a query: every unit of work is a card in one git tree, behind one ref, with a state machine, dependencies and a role.**
 
-- **What is left to do?** Tasks that are pending and whose dependencies are done.
-- **Who should do it?** The task names a role; the board says who is free.
-- **Is it finished?** A terminal state, a verdict, and a commit to point at.
+```
+refs/hive/v1/tasks      -> tree
+  auth-token-a1b2       -> blob (the card)
+```
 
-hive gives agents primitives: a lease on a path, a presence board, a freeze mode, a
-verdict on a commit. hive-tasks gives them work: a card that survives a crash, a
-dependency that keeps order, and a state nobody has to infer from a chat log.
+No server, no database, no queue process. A claim is a compare-and-swap on that one ref, so exactly one agent wins, and the paths it touches are leased through [hive-consensus](https://github.com/d86e/hive-consensus) at the same time.
 
-## What it is not
+> ~700 lines, zero dependencies, git >= 2.40
 
-- Not a scheduler. It does not start agents; it tells a dispatcher what may start next.
-- Not a planner. It does not split goals or invent subtasks; that stays with the model.
-- Not a database. Every task is a git ref, like the rest of hive.
+**Built for**: agent teams that already coordinate with hive; a queen that hands out work; a dispatcher that needs a stable list instead of a conversation.
 
-## Relation to the other two pieces
+**Not built for**: single-agent projects; anyone who wants a scheduler (this package never starts an agent); work that has no shared repository.
 
-| Project | Question it answers |
+---
+
+## The problem
+
+An agent crashes mid-run. Was task 4 done? Nobody knows. Another agent finishes a task and the queen's list is stale. Two agents pick up "the tests" because both read the same paragraph.
+
+A card fixes that: it has an id, a state, an owner, an attempt count and a verdict. The answer to "what is left" is a command, not a memory.
+
+## Install
+
+```bash
+npx hive-tasks init
+npx hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts
+```
+
+## 60-second demo
+
+```bash
+$ hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts
+auth-takes-an-object-dea2  [pending]  auth takes an object
+
+$ hive-tasks ready
+auth-takes-an-object-dea2         pending  coder      auth takes an object
+
+$ hive-tasks claim auth-takes-an-object-dea2 --agent agent-A
+auth-takes-an-object-dea2  [claimed]  auth takes an object
+  role: coder   owner: agent-A   attempt: 1
+
+$ hive-tasks claim auth-takes-an-object-dea2 --agent agent-B
+hive-tasks: task auth-takes-an-object-dea2 is claimed      # exit 2
+
+$ hive-tasks add --title "token tests" --role tester --after auth-takes-an-object-dea2
+$ hive-tasks ready
+Nothing ready.
+
+$ hive-tasks done auth-takes-an-object-dea2 --verdict pass
+$ hive-tasks ready
+token-tests-ba66                  pending  tester     token tests
+```
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| add --title T [--role R] [--scope P] [--after ID] [--priority N] | create a card |
+| list [--state S] [--role R] [--json] | every card |
+| ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
+| next [--role R] | the single best candidate |
+| claim <id> --agent A [--ttl 5m] | card CAS, then hive leases on the scope |
+| done <id> [--sha S] [--verdict pass\|fail] | finish, release leases, optionally record a verdict note |
+| fail <id> --reason R | failure is data: attempt stays |
+| retry <id> | failed or blocked back to pending |
+| block <id> --reason R / unblock <id> | park a card without losing it |
+
+Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
+
+## How a claim works
+
+1. the card CAS moves pending -> claimed in the task tree (one winner);
+2. the scope paths are claimed as hive leases, all or nothing;
+3. if a lease is refused, the card is reverted to pending with a reason.
+
+Reverting is another CAS we own, so a lost race never strands a lease. The card is the authority; the leases are the courtesy that keeps two agents out of the same file.
+
+## Where it fits
+
+| Project | Question |
 | --- | --- |
 | [merge-on-commit](https://github.com/d86e/merge-on-commit) | nobody lost their changes |
-| [hive-consensus](https://github.com/d86e/hive-consensus) | who is doing what, and may I touch this |
-| hive-tasks | what is left, in which order, and is it done |
+| [hive-consensus](https://github.com/d86e/hive-consensus) | who is doing what, may I touch this |
+| hive-tasks | what is left, in which order, is it done |
 
 ## Design
 
-- [SPEC.md](SPEC.md) — ref layout, task blob, state machine, CLI surface, events.
-- [docs/RFC-0001-task-cards.md](docs/RFC-0001-task-cards.md) — scope decisions, open questions, milestones.
+- [SPEC.md](SPEC.md): ref layout, card schema, state machine, claim algorithm, exit codes.
+- [docs/RFC-0001-task-cards.md](docs/RFC-0001-task-cards.md): why one tree instead of one ref per task, and why the queue is derived.
+
+## Limits
+
+- **Not a scheduler.** It never starts an agent; a dispatcher reads ready/next and spawns.
+- **One ref means one writer at a time.** Claims serialize and retry; that is intended.
+- **No per-card history.** Use .hive/events.jsonl, or turn on reflog for the one ref.
+- **Single repository.** Cards do not cross repositories.
 
 ## License
 

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Tool versions
+        run: node -v && git --version
+      - name: Unit tests
+        run: npm test
+      - name: End to end in a scratch repository
+        run: |
+          set -euo pipefail
+          repo="$(mktemp -d)"
+          cd "$repo"
+          git init -q .
+          git config user.email ci@example.com
+          git config user.name CI
+          echo a > a.txt && git add -A && git commit -qm base
+          id="$(node "$GITHUB_WORKSPACE/bin/hive-tasks.js" add --title ci --scope a.txt | head -1 | cut -d' ' -f1)"
+          node "$GITHUB_WORKSPACE/bin/hive-tasks.js" claim "$id" --agent ci
+          node "$GITHUB_WORKSPACE/bin/hive-tasks.js" done "$id"
+          node "$GITHUB_WORKSPACE/bin/hive-tasks.js" list --json
