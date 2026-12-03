@@ -69,7 +69,9 @@ token-tests-ba66                  pending  tester     token 测试
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 卡，按优先级、再按时间排序 |
 | next [--role R] | 只给最优的那一张 |
 | claim <id> --agent A [--ttl 5m] | 先卡片 CAS，再对 scope 拿 hive 租约 |
-| done <id> [--sha S] [--verdict pass\|fail] | 完成、释放租约、可选写判定 note |
+| renew <id> [--ttl 5m] | 续期认领，长任务不会被抢 |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放租约、记录 resultCommit；--verify 先跑验收命令 |
+| plan --file plan.json | 一次事务创建整棵依赖树 |
 | fail <id> --reason R | 失败是数据：attempt 保留 |
 | retry <id> | failed 或 blocked 回到 pending |
 | block <id> --reason R / unblock <id> | 挂起而不丢卡 |
@@ -83,6 +85,31 @@ token-tests-ba66                  pending  tester     token 测试
 3. 租约被拒就把卡 CAS 回 pending 并记原因。
 
 回滚是我们自己持有的另一次 CAS，所以输掉竞争不会泄漏租约。**卡是权威，租约是礼貌**——它只是让两个 agent 不去碰同一个文件。
+
+## agent 中途死掉怎么办
+
+每次认领都带 claimedUntil（--ttl，默认 5 分钟）。时间一过，这张卡就是**可回收的**：下一个来认领的 agent 直接接管，attempt +1，不需要人工介入：
+
+~~~bash
+$ hive-tasks claim slow-task-1a2b --agent agent-A --ttl 1s
+$ # agent A 在这里崩溃
+$ sleep 2
+$ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2，owner agent-B
+~~~
+
+跑得久的健康任务用 renew 续期。
+
+## 验收与冻结
+
+卡片可以带一条验收命令。**默认不执行**——卡片是仓库内容，默认执行等于让别人 push 一段代码就能在你机器上跑：
+
+~~~bash
+$ hive-tasks add --title "auth 改成对象入参" --acceptance "npm test -- auth"
+$ hive-tasks done auth-takes-an-object-dea2 --verify      # 执行验收，记录 resultCommit
+$ hive-tasks done auth-takes-an-object-dea2               # 只记录 resultCommit
+~~~
+
+hive 处于 freeze 模式时，ready 只返回带 fix 标签的卡，让热修能跑、其余等待。
 
 ## 和另外两块的关系
 

@@ -69,7 +69,9 @@ token-tests-ba66                  pending  tester     token tests
 | ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
 | next [--role R] | the single best candidate |
 | claim <id> --agent A [--ttl 5m] | card CAS, then hive leases on the scope |
-| done <id> [--sha S] [--verdict pass\|fail] | finish, release leases, optionally record a verdict note |
+| renew <id> [--ttl 5m] | extend a claim so a long run is not stolen |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release leases, record resultCommit; --verify runs the acceptance command first |
+| plan --file plan.json | create a whole dependency tree in one transaction |
 | fail <id> --reason R | failure is data: attempt stays |
 | retry <id> | failed or blocked back to pending |
 | block <id> --reason R / unblock <id> | park a card without losing it |
@@ -83,6 +85,35 @@ Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, d
 3. if a lease is refused, the card is reverted to pending with a reason.
 
 Reverting is another CAS we own, so a lost race never strands a lease. The card is the authority; the leases are the courtesy that keeps two agents out of the same file.
+
+## When an agent dies
+
+Every claim carries claimedUntil (the --ttl, 5 minutes by default). Once it passes, the
+card is **reclaimable**: the next agent that claims it takes over as if the card were
+pending, incrementing attempt. No operator, no stale lock:
+
+~~~bash
+$ hive-tasks claim slow-task-1a2b --agent agent-A --ttl 1s
+$ # agent A dies here
+$ sleep 2
+$ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2, owner agent-B
+~~~
+
+A long but healthy run calls renew to keep its claim.
+
+## Acceptance and freeze
+
+A card may carry an acceptance command. It is **not** executed by default, because a card
+is repository content and executing it would mean running code someone else pushed:
+
+~~~bash
+$ hive-tasks add --title "auth takes an object" --acceptance "npm test -- auth"
+$ hive-tasks done auth-takes-an-object-dea2 --verify      # runs it, records resultCommit
+$ hive-tasks done auth-takes-an-object-dea2               # records resultCommit only
+~~~
+
+When hive mode is freeze, ready returns only cards tagged fix, so the hotfix can run while
+the pipeline is red. Everything else waits.
 
 ## Where it fits
 

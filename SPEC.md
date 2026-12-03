@@ -62,6 +62,10 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
   "owner": null,
   "attempt": 0,
   "priority": 0,
+  "tags": [],
+  "acceptance": "",
+  "claimedUntil": null,
+  "resultCommit": null,
   "verdict": null,
   "createdBy": "queen",
   "createdAt": "2026-12-03T15:00:00.000Z",
@@ -79,6 +83,10 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 | owner | agent id while claimed |
 | attempt | incremented on every claim; used to stop retry loops |
 | verdict | pass or fail, copied from the hive verdict when done |
+| tags | free labels; "fix" is special (see mode) |
+| acceptance | optional shell command; only run by done --verify |
+| claimedUntil | expiry of the current claim; a claimed card past it is reclaimable |
+| resultCommit | the commit recorded when the card was done |
 
 ## 4. State machine
 
@@ -101,6 +109,10 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 
 Stored states are pending, claimed, done, failed, blocked. ready is always computed.
 
+A claimed card carries claimedUntil. Once that time passes the card is **reclaimable**:
+claim may take it over exactly as if it were pending, incrementing attempt. This is how
+a crashed or starved agent is recovered without an operator.
+
 Every transition is a compare-and-swap on the task ref: read the blob, verify the
 current state, write the new blob with the ref's current sha as the expected value.
 Two claimants therefore cannot both win.
@@ -111,7 +123,8 @@ A task is ready when:
 
 1. state is pending;
 2. every id in after exists and is done;
-3. hive mode is free (or the dispatcher was started with --force).
+3. hive mode is free, or the card is tagged "fix" (the fix must be able to run while the
+   pipeline is frozen).
 
 A missing dependency id is a data error: report it, do not treat it as satisfied.
 

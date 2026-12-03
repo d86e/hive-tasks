@@ -1,9 +1,10 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { listRaw, mutate, readTask } from "./store.js";
-import { create, isReady, order, transition } from "./task.js";
+import { create, isReady, isReclaimable, order, transition } from "./task.js";
 import { addVerdict, claimLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
 import { append } from "./events.js";
 
@@ -14,13 +15,16 @@ const USAGE = [
   "",
   "USAGE",
   "  hive-tasks init                                  create .hive/ and the AGENTS.md section",
-  "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--goal G] [--priority N]",
+  "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--tag T] [--priority N]",
+  "                    [--goal G] [--acceptance CMD]",
   "  hive-tasks list [--json] [--state S] [--role R]",
   "  hive-tasks show <id> [--json]",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
   "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then hive leases",
-  "  hive-tasks done <id> [--sha S] [--verdict pass|fail]",
+  "  hive-tasks renew <id> [--ttl 5m]                 extend a claim",
+  "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction",
+  "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
   "  hive-tasks fail <id> --reason R",
   "  hive-tasks retry <id>",
   "  hive-tasks block <id> --reason R | unblock <id>",
@@ -41,13 +45,17 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], after: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false };
+  const out = { args: [], scopes: [], after: [], tags: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
     else if (arg === "--force") out.force = true;
     else if (arg === "--scope") out.scopes.push(value(argv, i++, arg));
     else if (arg === "--after") out.after.push(value(argv, i++, arg));
+    else if (arg === "--tag") out.tags.push(value(argv, i++, arg));
+    else if (arg === "--acceptance") out.acceptance = value(argv, i++, arg);
+    else if (arg === "--verify") out.verify = true;
+    else if (arg === "--file") out.file = value(argv, i++, arg);
     else if (arg === "--reason") out.reason = value(argv, i++, arg);
     else if (arg === "--agent") out.agent = value(argv, i++, arg);
     else if (arg === "--ttl") out.ttl = value(argv, i++, arg);
@@ -125,6 +133,61 @@ function run(argv) {
     return;
   }
 
+  if (command === "plan") {
+    const raw = options.file ? fs.readFileSync(options.file, "utf8") : fs.readFileSync(0, "utf8");
+    let plan;
+    try { plan = JSON.parse(raw); } catch { fail("plan is not valid JSON", 2); }
+    if (!Array.isArray(plan) || plan.length === 0) fail("plan must be a non-empty JSON array", 2);
+
+    const keys = new Map();
+    const drafts = plan.map((entry) => {
+      if (!entry || !entry.title) fail("every plan entry needs a title", 2);
+      const task = create({
+        title: entry.title,
+        goal: entry.goal,
+        role: entry.role,
+        scope: entry.scope || [],
+        after: [],
+        priority: entry.priority,
+        tags: entry.tags || [],
+        acceptance: entry.acceptance || "",
+        createdBy: options.agent || process.env.HIVE_AGENT || "planner",
+      });
+      if (entry.key) keys.set(entry.key, task.id);
+      return { entry, task };
+    });
+    for (const draft of drafts) {
+      draft.task.after = (draft.entry.after || []).map((dep) => keys.get(dep) || dep);
+    }
+
+    const result = mutate(repo, (tasks) => {
+      const known = new Set([...tasks.map((task) => task.id), ...drafts.map((draft) => draft.task.id)]);
+      for (const draft of drafts) {
+        for (const dep of draft.task.after) if (!known.has(dep)) throw new Error("unknown dependency: " + dep);
+      }
+      return [...tasks, ...drafts.map((draft) => draft.task)];
+    });
+    if (!result.ok) fail("could not write the task board");
+    append(repo, { actor: "planner", kind: "task_plan", count: drafts.length });
+    for (const draft of drafts) process.stdout.write(draft.task.id + "  " + draft.task.title + "\n");
+    return;
+  }
+
+  if (command === "renew") {
+    const id = options.args[0];
+    if (!id) fail("renew needs a task id", 2);
+    const agent = identity(repo, options.agent);
+    const ttlMs = parseTtl(options.ttl);
+    const current = readTask(repo, id);
+    if (!current) fail("no such task: " + id, 2);
+    if (current.state !== "claimed" || current.owner !== agent) fail("task " + id + " is not claimed by " + agent, 2);
+    const result = mutate(repo, (tasks) => tasks.map((entry) => (entry.id === id ? { ...entry, claimedUntil: new Date(Date.now() + ttlMs).toISOString(), updatedAt: new Date().toISOString() } : entry)));
+    if (!result.ok) fail("could not renew " + id);
+    append(repo, { actor: agent, kind: "task_renew", task: id });
+    process.stdout.write(id + " renewed for " + Math.round(ttlMs / 1000) + "s\n");
+    return;
+  }
+
   if (command === "add") {
     if (!options.title) fail("--title is required", 2);
     const task = create({
@@ -134,6 +197,8 @@ function run(argv) {
       scope: options.scopes,
       after: options.after,
       priority: options.priority,
+      tags: options.tags,
+      acceptance: options.acceptance || "",
       createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
     });
     const result = mutate(repo, (tasks) => {
@@ -182,11 +247,15 @@ function run(argv) {
     const id = options.args[0];
     if (!id) fail("claim needs a task id", 2);
     const agent = identity(repo, options.agent);
-    if (readMode(repo) === "freeze" && !options.force) fail("mode is freeze: no new work (use --force to override)", 2);
+    const ttlMs = parseTtl(options.ttl);
 
     const preview = readTask(repo, id);
     if (!preview) fail("no such task: " + id, 2);
-    if (preview.state !== "pending") fail("task " + id + " is " + preview.state, 2);
+    if (readMode(repo) === "freeze" && !options.force && !(preview.tags || []).includes("fix")) {
+      fail("mode is freeze: only fix-tagged cards may be claimed (use --force to override)", 2);
+    }
+    const reclaim = isReclaimable(preview);
+    if (preview.state !== "pending" && !reclaim) fail("task " + id + " is " + preview.state, 2);
     if (!isReady(preview, byId(board(repo)), { modeFree: true })) fail("task " + id + " is not ready (dependencies or mode)", 2);
 
     let claimed = null;
@@ -195,9 +264,14 @@ function run(argv) {
         const map = byId(tasks);
         const task = map.get(id);
         if (!task) throw new Error("no such task: " + id);
-        if (task.state !== "pending") throw new Error("task " + id + " is " + task.state);
+        if (task.state !== "pending" && !isReclaimable(task)) throw new Error("task " + id + " is " + task.state);
         if (!isReady(task, map, { modeFree: true })) throw new Error("task " + id + " is not ready (dependencies or mode)");
-        claimed = transition(task, "claimed", { owner: agent, attempt: (task.attempt || 0) + 1, reason: null });
+        claimed = transition(task, "claimed", {
+          owner: agent,
+          attempt: (task.attempt || 0) + 1,
+          reason: null,
+          claimedUntil: new Date(Date.now() + ttlMs).toISOString(),
+        });
         return tasks.map((entry) => (entry.id === id ? claimed : entry));
       });
     } catch (error) {
@@ -206,7 +280,6 @@ function run(argv) {
 
     if (!claimed) fail("could not claim " + id, 2);
 
-    const ttlMs = parseTtl(options.ttl);
     const leases = claimLeases(repo, { paths: claimed.scope, agent, ttlMs, taskId: claimed.id });
     if (leases.granted === false) {
       const holder = leases.denied[0];
@@ -231,11 +304,22 @@ function run(argv) {
     if (command === "retry" && current.state !== "failed" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not failed or blocked", 2);
     if (command === "unblock" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not blocked", 2);
 
+    if (command === "done" && options.verify) {
+      if (!current.acceptance) fail("task " + id + " has no acceptance command", 2);
+      const run = spawnSync("sh", ["-c", current.acceptance], { cwd: repo.top, encoding: "utf8" });
+      if (run.stdout) process.stdout.write(run.stdout);
+      if (run.stderr) process.stderr.write(run.stderr);
+      if (run.status !== 0) fail("acceptance failed for " + id, 1);
+    }
+
+    const head = git(["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: repo.top, allowFail: true }).stdout.trim();
     const targetState = command === "done" ? "done" : command === "fail" ? "failed" : command === "block" ? "blocked" : "pending";
     const patch = {
       owner: null,
       verdict: command === "done" ? (options.verdict || null) : current.verdict,
       reason: options.reason || null,
+      resultCommit: command === "done" ? (options.sha || head || null) : current.resultCommit,
+      claimedUntil: null,
     };
 
     const result = mutate(repo, (tasks) => tasks.map((entry) => (entry.id === id ? transition(entry, targetState, patch) : entry)));

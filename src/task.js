@@ -20,7 +20,7 @@ export function now() {
   return new Date().toISOString();
 }
 
-export function create({ title, goal, role, scope, after, priority, createdBy }) {
+export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance }) {
   if (!title || !title.trim()) throw new Error("title is required");
   const time = now();
   return {
@@ -35,6 +35,10 @@ export function create({ title, goal, role, scope, after, priority, createdBy })
     owner: null,
     attempt: 0,
     priority: Number.isFinite(priority) ? priority : 0,
+    tags: tags || [],
+    acceptance: acceptance || "",
+    claimedUntil: null,
+    resultCommit: null,
     verdict: null,
     reason: null,
     createdBy: createdBy || "unknown",
@@ -43,11 +47,27 @@ export function create({ title, goal, role, scope, after, priority, createdBy })
   };
 }
 
-/** A task is ready when it is pending, unlocked by mode, and its deps are done. */
-export function isReady(task, byId, { modeFree = true } = {}) {
-  if (task.state !== "pending") return false;
-  if (!modeFree) return false;
+/** A claimed card whose claim expired can be taken over by the next agent. */
+export function isReclaimable(task, now = Date.now()) {
+  if (task.state !== "claimed") return false;
+  if (!task.claimedUntil) return false;
+  return Date.parse(task.claimedUntil) <= now;
+}
+
+function depsDone(task, byId) {
   return (task.after || []).every((id) => byId.get(id) && byId.get(id).state === "done");
+}
+
+/**
+ * Ready = pending (or a reclaimable claim), dependencies done, and allowed by mode:
+ * in freeze only tags include "fix", because the fix itself must be able to run.
+ */
+export function isReady(task, byId, { modeFree = true, now = Date.now() } = {}) {
+  const claimable = task.state === "pending" || isReclaimable(task, now);
+  if (!claimable) return false;
+  if (!depsDone(task, byId)) return false;
+  if (modeFree) return true;
+  return Array.isArray(task.tags) && task.tags.includes("fix");
 }
 
 /** Queue order: higher priority first, then oldest first. */

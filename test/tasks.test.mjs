@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { add, CLI, git, list, makeRepo, tasks } from "./helpers.mjs";
 
@@ -126,4 +128,81 @@ test("the board lives in one tree ref", () => {
   assert.equal(refs, "refs/hive/v1/tasks");
   const entries = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n");
   assert.equal(entries.length, 2);
+});
+
+test("freeze lets only fix-tagged cards through", () => {
+  const dir = makeRepo();
+  const normal = add(dir, ["--title", "normal"]);
+  const fix = add(dir, ["--title", "hotfix", "--tag", "fix"]);
+
+  const blob = git(dir, ["hash-object", "-w", "--stdin"], {
+    input: JSON.stringify({ v: 1, mode: "freeze", reason: "red build", since: new Date().toISOString() }),
+  });
+  git(dir, ["update-ref", "refs/hive/v1/mode", blob]);
+
+  const ready = JSON.parse(tasks(dir, ["ready", "--json"]).stdout).map((task) => task.id);
+  assert.deepEqual(ready, [fix]);
+  assert.equal(tasks(dir, ["claim", normal, "--agent", "a"]).status, 2);
+  assert.equal(tasks(dir, ["claim", fix, "--agent", "a"]).status, 0);
+});
+
+test("an expired claim can be reclaimed by another agent", async () => {
+  const dir = makeRepo();
+  const id = add(dir, ["--title", "slow"]);
+  const first = tasks(dir, ["claim", id, "--agent", "a", "--ttl", "1s"]);
+  assert.equal(first.status, 0, first.stderr);
+
+  assert.equal(tasks(dir, ["claim", id, "--agent", "b"]).status, 2);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+
+  const second = tasks(dir, ["claim", id, "--agent", "b"]);
+  assert.equal(second.status, 0, second.stderr);
+  const task = list(dir)[0];
+  assert.equal(task.owner, "b");
+  assert.equal(task.attempt, 2);
+});
+
+test("renew extends the claim", () => {
+  const dir = makeRepo();
+  const id = add(dir, ["--title", "long", "--ttl", "1s"]);
+  tasks(dir, ["claim", id, "--agent", "a", "--ttl", "60s"]);
+  const before = list(dir)[0].claimedUntil;
+  const renewed = tasks(dir, ["renew", id, "--agent", "a", "--ttl", "2m"]);
+  assert.equal(renewed.status, 0, renewed.stderr);
+  const after = list(dir)[0].claimedUntil;
+  assert.ok(Date.parse(after) > Date.parse(before));
+});
+
+test("done --verify runs the acceptance command", () => {
+  const dir = makeRepo();
+  const ok = add(dir, ["--title", "ok", "--acceptance", "true"]);
+  tasks(dir, ["claim", ok, "--agent", "a"]);
+  const passed = tasks(dir, ["done", ok, "--verify"]);
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(list(dir)[0].state, "done");
+  assert.ok(list(dir)[0].resultCommit);
+
+  const bad = add(dir, ["--title", "bad", "--acceptance", "false"]);
+  tasks(dir, ["claim", bad, "--agent", "a"]);
+  const failed = tasks(dir, ["done", bad, "--verify"]);
+  assert.equal(failed.status, 1);
+  assert.equal(list(dir).find((task) => task.id === bad).state, "claimed");
+});
+
+test("plan creates a whole DAG in one transaction", () => {
+  const dir = makeRepo();
+  const file = path.join(dir, "plan.json");
+  fs.writeFileSync(file, JSON.stringify([
+    { key: "schema", title: "migrate schema", role: "coder" },
+    { key: "api", title: "update api", role: "coder", after: ["schema"] },
+    { key: "tests", title: "write tests", role: "tester", after: ["api"], priority: 5 },
+  ]));
+  const created = tasks(dir, ["plan", "--file", file]);
+  assert.equal(created.status, 0, created.stderr);
+
+  const all = list(dir);
+  assert.equal(all.length, 3);
+  const byTitle = new Map(all.map((task) => [task.title, task]));
+  assert.deepEqual(byTitle.get("update api").after, [byTitle.get("migrate schema").id]);
+  assert.deepEqual(JSON.parse(tasks(dir, ["ready", "--json"]).stdout).map((task) => task.title), ["migrate schema"]);
 });
