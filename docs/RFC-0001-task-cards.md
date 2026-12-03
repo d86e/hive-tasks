@@ -75,7 +75,12 @@ Trade-offs accepted:
 
 ## Decision 4: readiness is computed, not stored
 
-Storing ready invites drift: a dependency finishes and nobody updates the dependent.
+Storing the queue (or a head pointer) invites drift: a dependency finishes and nobody
+updates the dependent; a card is claimed and the queue still lists it.
+
+So the queue is the task tree filtered and sorted - priority, then createdAt - and
+nothing else is stored. Claiming is still a CAS on the card, so the ordering is an
+optimization for who looks first, never a lock.
 Computing it makes ready a query over after + state, and the state machine only needs
 pending / claimed / done / failed / blocked.
 

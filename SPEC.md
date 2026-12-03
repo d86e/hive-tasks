@@ -61,6 +61,7 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
   "state": "pending",
   "owner": null,
   "attempt": 0,
+  "priority": 0,
   "verdict": null,
   "createdBy": "queen",
   "createdAt": "2026-12-03T15:00:00.000Z",
@@ -114,12 +115,18 @@ A task is ready when:
 
 A missing dependency id is a data error: report it, do not treat it as satisfied.
 
+The queue is that set, sorted by priority (descending) and then createdAt (ascending).
+There is no stored queue and no head pointer: ordering is a query over the task tree, so
+it cannot drift from the cards. Two dispatchers that read the list at the same moment
+see the same order; the claim CAS still gives exactly one winner per card.
+
 ## 6. CLI
 
 ```
 hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G]
 hive-tasks list [--json] [--state S] [--role R]
 hive-tasks ready [--json] [--limit N] [--role R]
+hive-tasks next [--role R] [--json]      # the single best candidate, or null
 hive-tasks show <id> [--json]
 hive-tasks claim <id> --agent A [--ttl 5m]
 hive-tasks done <id> [--sha S] [--verdict pass|fail]
