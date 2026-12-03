@@ -151,6 +151,14 @@ claimed card releases its hive leases, so no orphan lease is left behind. On a s
 card reopen always resets the chain (default first stage, --stage KEY selects another),
 including a card that is currently pending.
 
+`rm` is the only destructive command: it removes the card's blob from the task tree in
+one CAS. pending, failed, blocked and done cards are deletable. A claimed card is refused
+(exit 2, with a hint to release or reopen it) unless --force is given; --force releases
+exactly that claim's hive leases and then deletes the card, so a forced delete cannot
+strand a lease. Deleting a card is not idempotent: an unknown id is exit 2, and a second
+`rm` of the same id reports "no such task". Cards that named the deleted id in `after`
+now have a missing dependency, which the ready computation reports as a data error.
+
 | From | Command | To | Effect |
 | --- | --- | --- | --- |
 | pending | claim | claimed | CAS winner; attempt + 1 |
@@ -166,6 +174,8 @@ including a card that is currently pending.
 | blocked | reopen | pending | attempt + 1 |
 | pending | reopen | pending | no-op (exit 0) |
 | any stored state | block | blocked | block accepts any state |
+| pending/failed/blocked/done | rm | deleted | removes the blob in one CAS |
+| claimed | rm --force | deleted | releases the claim's leases, then removes the blob |
 
 - pending: exists, dependencies not satisfied (or no capacity to run it).
 - ready: pending with every id in after in state done. Computed, never stored.
@@ -285,6 +295,7 @@ see the same order; the claim CAS still gives exactly one winner per card.
     hive-tasks block <id> --reason R
     hive-tasks unblock <id>
     hive-tasks reopen <id> [--reason R] [--stage KEY]
+    hive-tasks rm <id> [--force] [--json]
 
 `--stage ROLE[:ACCEPTANCE]` is repeatable: each flag adds one stage in order, and the
 stage key is derived from the role (duplicates become role-2, role-3...). `--stages
@@ -309,7 +320,9 @@ the leases and keeps the attempt counter. retry accepts failed or blocked and re
 card to pending (or resets the chain to a stage). block accepts any state; unblock
 accepts blocked. reopen accepts every stored state, returns the card to pending and
 releases a claimed card's leases (section 4). add --review-of links a review card to its
-upstream (section 4.1).
+upstream (section 4.1). rm deletes pending, failed, blocked and done cards, and refuses a
+claimed card (exit 2) unless --force, which releases the claim's leases first; it prints
+the deleted card (with `deleted: true`) under --json.
 
 ## 7. Role resolution (dispatchers)
 
@@ -355,8 +368,11 @@ Each command appends one line to .hive/events.jsonl:
 ```
 
 kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block,
-task_unblock, task_renew, task_plan, reopen, review_failed, stage_done, stage_failed,
-stage_advanced, stage_rewound.
+task_unblock, task_renew, task_plan, task_delete, reopen, review_failed, stage_done,
+stage_failed, stage_advanced, stage_rewound.
+
+`task_delete` records the removed card: it carries both `task` and `id` (the card id),
+`state` (the state the card had when it was deleted) and `actor`.
 
 A review card that fails appends two extra events: reopen for the upstream card it sends
 back to pending, and review_failed for the review itself (with reviewOf and reopened).

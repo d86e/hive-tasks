@@ -47,6 +47,7 @@ const USAGE = [
   "  hive-tasks reopen <id> [--reason R] [--agent A] [--stage KEY]",
   "                                      any state back to pending, attempt+1; a staged card",
   "                                      resets to KEY (default the first stage)",
+  "  hive-tasks rm <id> [--force] [--json]            delete a card; a claimed card needs --force",
   "",
   "ENVIRONMENT",
   "  HIVE_AGENT=name   identity used for claims",
@@ -313,6 +314,43 @@ function run(argv) {
     if (previous.state === "claimed") releaseLeases(repo, { paths: previous.scope, agent: previous.owner || agent });
     append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt, stage: isStaged(reopened) ? reopened.stage : undefined });
     return printTask(reopened, options.json);
+  }
+
+  if (command === "rm") {
+    const id = options.args[0];
+    if (!id) fail("rm needs a task id", 2);
+    const agent = options.agent || process.env.HIVE_AGENT || "unknown";
+    const current = readTask(repo, id);
+    if (!current) fail("no such task: " + id, 2);
+    if (current.state === "claimed" && !options.force) {
+      fail("task " + id + " is claimed by " + (current.owner || "another agent") + "; release or reopen it first, or use --force", 2);
+    }
+
+    // The blob is removed by the same CAS that reads the board, so a card that
+    // moved meanwhile (another writer, a concurrent claim) is re-checked
+    // instead of racing the tree write.
+    let deleted = null;
+    try {
+      const result = mutate(repo, (tasks) => {
+        const task = byId(tasks).get(id);
+        if (!task) throw new Error("no such task: " + id);
+        if (task.state === "claimed" && !options.force) {
+          throw new Error("task " + id + " is claimed by " + (task.owner || "another agent") + "; release or reopen it first, or use --force");
+        }
+        deleted = task;
+        return tasks.filter((entry) => entry.id !== id);
+      });
+      if (!result.ok) fail("could not delete " + id + " (too much contention)");
+    } catch (error) {
+      fail(error.message, 2);
+    }
+
+    // --force deletes a claimed card only after releasing exactly the leases
+    // that claim holds, so a forced delete cannot strand them.
+    if (deleted.state === "claimed") releaseLeases(repo, { paths: deleted.scope, agent: deleted.owner || agent });
+    append(repo, { actor: agent, kind: "task_delete", task: id, id, state: deleted.state });
+    if (options.json) return process.stdout.write(JSON.stringify({ ...viewTask(deleted), deleted: true }, null, 2) + "\n");
+    return process.stdout.write(id + "  deleted  [" + deleted.state + "]  " + deleted.title + "\n");
   }
 
   if (command === "add") {

@@ -77,6 +77,7 @@ token-tests-ba66                  pending  tester     token tests
 | retry <id> [--stage KEY] | failed or blocked back to pending (or reset a chain to KEY) |
 | block <id> --reason R / unblock <id> | park a card without losing it |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases; a staged card resets to KEY (default the first stage) |
+| rm <id> [--force] [--json] | delete a pending/failed/blocked/done card; a claimed card is refused (exit 2) unless --force, which releases its leases first |
 
 Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
 
@@ -124,6 +125,24 @@ $ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2, owner agent-B
 ~~~
 
 A long but healthy run calls renew to keep its claim.
+
+## Deleting a card
+
+Remove a card that should not stay on the board:
+
+~~~bash
+$ hive-tasks rm stale-card-1a2b
+stale-card-1a2b  deleted  [pending]  stale card
+
+$ hive-tasks rm working-card-9f8e
+hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it first, or use --force   # exit 2
+$ hive-tasks rm working-card-9f8e --force     # releases the claim's leases, then deletes
+~~~
+
+pending, failed, blocked and done cards are deletable. A claimed card is protected on
+purpose: delete it with --force, which releases exactly that claim's hive leases first, so
+no lease is stranded. An unknown id is exit 2, and a second delete reports "no such task"
+instead of pretending to succeed.
 
 ## Acceptance and freeze
 

@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-04
+
+### Added
+
+- `rm <id> [--force] [--json]`: delete a task card. pending, failed, blocked and done
+  cards are removed by one compare-and-swap on refs/hive/v1/tasks, which drops the
+  card's blob from the tree. A claimed card is refused with exit 2 and a hint to
+  release or reopen it first; `--force` releases exactly that claim's hive leases
+  before deleting, so a forced delete never strands a lease. An unknown id is exit 2
+  and a second delete reports "no such task" instead of succeeding silently, so the
+  command is never a silent idempotent.
+- Events: `task_delete`, carrying the card id, its state before the delete and the actor.
+
+### Tests
+
+- 40 node:test scenarios: the original 34 unchanged, plus test/delete.test.mjs covering
+  every deletable state, blob removal, the claimed refusal and its lease, --force lease
+  release, the task_delete event, unknown ids, the non-idempotent second delete and
+  --json output.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
@@ -128,6 +148,7 @@ All notable changes to this project are documented here. The format follows
 - SPEC.md and RFC-0001 (why one tree, why the queue is derived).
 - 9 node:test scenarios, including two concurrent claims.
 
+[1.5.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.5.0
 [1.4.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.4.0
 [1.3.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.3.0
 [1.1.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.1.0

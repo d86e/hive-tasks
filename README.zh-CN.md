@@ -77,6 +77,7 @@ token-tests-ba66                  pending  tester     token 测试
 | retry <id> [--stage KEY] | failed 或 blocked 回到 pending（或把链复位到 KEY） |
 | block <id> --reason R / unblock <id> | 挂起而不丢卡 |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约；带阶段的卡复位到 KEY（默认第一阶段） |
+| rm <id> [--force] [--json] | 删除 pending/failed/blocked/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放租约再删 |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
 
@@ -120,6 +121,23 @@ $ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2，owner agent-
 ~~~
 
 跑得久的健康任务用 renew 续期。
+
+## 删除卡片
+
+不再需要的卡可以删掉：
+
+~~~bash
+$ hive-tasks rm stale-card-1a2b
+stale-card-1a2b  deleted  [pending]  stale card
+
+$ hive-tasks rm working-card-9f8e
+hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it first, or use --force   # 退出码 2
+$ hive-tasks rm working-card-9f8e --force     # 先释放认领时的租约，再删除
+~~~
+
+pending、failed、blocked、done 的卡都可以删。claimed 的卡是**故意保护**的：要加
+--force 才删，并且会先释放这次认领持有的 hive 租约，不会留下孤儿租约。未知 id 退出码
+为 2；第二次删除会报 "no such task"，不会静默成功。
 
 ## 验收与冻结
 
