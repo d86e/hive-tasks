@@ -111,7 +111,7 @@ $ hive-tasks done auth-takes-an-object-dea2               # 只记录 resultComm
 
 hive 处于 freeze 模式时，ready 只返回带 fix 标签的卡，让热修能跑、其余等待。
 
-## 和另外两块的关系
+## 和谁配合
 
 | 项目 | 回答的问题 |
 | --- | --- |

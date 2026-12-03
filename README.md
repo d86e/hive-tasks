@@ -115,7 +115,7 @@ $ hive-tasks done auth-takes-an-object-dea2               # records resultCommit
 When hive mode is freeze, ready returns only cards tagged fix, so the hotfix can run while
 the pipeline is red. Everything else waits.
 
-## Where it fits
+## Works with
 
 | Project | Question |
 | --- | --- |
