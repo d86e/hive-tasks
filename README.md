@@ -78,6 +78,28 @@ token-tests-ba66                  pending  tester     token tests
 
 Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
 
+## Resource keys
+
+scope entries are usually paths, but the lease layer does not care: any stable string
+works. Use a prefix for shared things that are not files:
+
+~~~bash
+hive-tasks add --title "run the dev server" --scope src/web --scope resource:port:3000
+hive-tasks add --title "migrate"            --scope resource:db:dev
+~~~
+
+Two cards that name the same resource cannot be claimed at the same time, which is the
+same guarantee files get. Nothing else is required: no daemon watches ports.
+
+## Stats
+
+~~~bash
+hive-tasks stats
+hive-tasks stats --json
+~~~
+
+Counts by state and role, plus the oldest pending card.
+
 ## How a claim works
 
 1. the card CAS moves pending -> claimed in the task tree (one winner);

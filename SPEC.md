@@ -77,7 +77,7 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 | --- | --- |
 | goal | what the worker should achieve; free text, no format |
 | role | who may claim: a role name the team agrees on (coder, tester, reviewer, ...) |
-| scope | paths the task is expected to touch; used to claim hive leases |
+| scope | paths or resource keys the task expects to touch; used for hive leases. A resource key is any stable string such as resource:port:3000 |
 | after | ids that must be done before this becomes ready |
 | state | see below |
 | owner | agent id while claimed |

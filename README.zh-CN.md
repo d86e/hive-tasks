@@ -78,6 +78,26 @@ token-tests-ba66                  pending  tester     token 测试
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
 
+## 资源 key
+
+scope 里通常放路径，但租约层并不关心内容：任何稳定字符串都行。共享资源用前缀表达：
+
+~~~bash
+hive-tasks add --title "起 dev server" --scope src/web --scope resource:port:3000
+hive-tasks add --title "跑迁移"        --scope resource:db:dev
+~~~
+
+两张卡写了同一个资源，就不可能同时被认领——和文件拿到的是同一种保证。不需要额外的东西：没有守护进程去盯端口。
+
+## 统计
+
+~~~bash
+hive-tasks stats
+hive-tasks stats --json
+~~~
+
+按状态和角色计数，外加最老的 pending 卡。
+
 ## claim 怎么走
 
 1. 卡片 CAS 把 pending 推到 claimed（唯一赢家）；

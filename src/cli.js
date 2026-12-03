@@ -334,6 +334,24 @@ function run(argv) {
     return printTask(readTask(repo, id), options.json);
   }
 
+  if (command === "stats") {
+    const items = board(repo);
+    const byState = {};
+    const byRole = {};
+    let oldest = null;
+    for (const task of items) {
+      byState[task.state] = (byState[task.state] || 0) + 1;
+      byRole[task.role] = (byRole[task.role] || 0) + 1;
+      if (task.state === "pending" && (!oldest || task.createdAt < oldest.createdAt)) oldest = task;
+    }
+    const summary = { total: items.length, byState, byRole, oldestPending: oldest ? { id: oldest.id, createdAt: oldest.createdAt } : null };
+    if (options.json) return process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+    process.stdout.write("cards: " + summary.total + "\n");
+    for (const [state, count] of Object.entries(byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
+    if (oldest) process.stdout.write("oldest pending: " + oldest.id + " (" + oldest.createdAt + ")\n");
+    return;
+  }
+
   fail("unknown command: " + command, 2);
 }
 

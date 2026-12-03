@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-04
+
+### Added
+
+- hive-tasks stats [--json]: counts by state and role, plus the oldest pending card.
+- Resource keys: scope entries may be any stable string (resource:port:3000,
+  resource:db:dev), so non-file shared resources are leased exactly like files.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added
