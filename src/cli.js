@@ -117,10 +117,10 @@ function printTask(task, json) {
 function run(argv) {
   const command = argv[0];
   const options = parse(argv.slice(1));
-  const repo = repoInfo(process.cwd());
-
   if (!command || command === "-h" || command === "--help" || command === "help") return process.stdout.write(USAGE + "\n");
   if (command === "-V" || command === "--version" || command === "version") return process.stdout.write(VERSION + "\n");
+
+  const repo = repoInfo(process.cwd());
 
   if (command === "init") {
     ensureState(repo);
