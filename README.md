@@ -14,7 +14,7 @@ refs/hive/v1/tasks      -> tree
 
 No server, no database, no queue process. A claim is a compare-and-swap on that one ref, so exactly one agent wins, and the paths it touches are leased through [hive-consensus](https://github.com/d86e/hive-consensus) at the same time.
 
-> ~700 lines, zero dependencies, git >= 2.40
+> ~1,400 lines, zero dependencies, git >= 2.40
 
 **Built for**: agent teams that already coordinate with hive; a queen that hands out work; a dispatcher that needs a stable list instead of a conversation.
 
@@ -64,18 +64,19 @@ token-tests-ba66                  pending  tester     token tests
 
 | Command | Effect |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] | create a card; --review-of links it to the card it tests |
+| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a card; --review-of links it to the card it tests; --stage/--stages build a stage chain |
 | list [--state S] [--role R] [--json] | every card |
+| show <id> [--json] | one card, its stage chain, and the resolved role source |
 | ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
 | next [--role R] | the single best candidate |
 | claim <id> --agent A [--ttl 5m] | card CAS, then hive leases on the scope |
 | renew <id> [--ttl 5m] | extend a claim so a long run is not stolen |
-| done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release leases, record resultCommit; --verify runs the acceptance command first |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release leases, record resultCommit; on a staged card it opens the next stage; --verify runs the current stage acceptance first |
 | plan --file plan.json | create a whole dependency tree in one transaction |
-| fail <id> --reason R | failure is data: attempt stays |
-| retry <id> | failed or blocked back to pending |
+| fail <id> --reason R | failure is data: attempt stays; a stage with a done onFail target rewinds instead |
+| retry <id> [--stage KEY] | failed or blocked back to pending (or reset a chain to KEY) |
 | block <id> --reason R / unblock <id> | park a card without losing it |
-| reopen <id> [--reason R] [--agent A] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases |
+| reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's leases; a staged card resets to KEY (default the first stage) |
 
 Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, path busy).
 
@@ -150,6 +151,59 @@ reviewOf is stored, and the upstream id is added to after, so the review only be
 ready once the implementation is done. When the review fails, the upstream card is
 reopened automatically (attempt + 1, reason "test failed: ...") while the review card
 becomes failed and can be retried. A passing review leaves the upstream alone.
+
+## Stage chains
+
+One card can carry an ordered chain of stages instead of a single role. Every stage has a
+role, an optional acceptance command and an optional onFail target:
+
+~~~bash
+$ hive-tasks add --title "ship auth" --stage coder --stage tester:"npm test" --stage reviewer
+$ hive-tasks claim ship-auth-1a2b --agent agent-A     # the coder stage
+$ hive-tasks done ship-auth-1a2b                      # stage done, next stage opens, card stays pending
+$ hive-tasks ready --role tester                      # the same card, now routed to the tester
+~~~
+
+done marks the current stage done and opens the next one, releasing the claim but not the
+card; only the last stage finishes the card. claim accepts only the current pending stage,
+so two agents cannot work two stages at once. --stages FILE writes explicit keys,
+per-stage acceptance and onFail in one JSON array:
+
+~~~json
+[
+  { "key": "code", "role": "coder" },
+  { "key": "test", "role": "tester", "onFail": "code" }
+]
+~~~
+
+When a stage with onFail fails and its target is done, the chain rewinds: the target and
+everything after it become pending again, attempt + 1, and the card is ready for the
+earlier role instead of dying. fail without a usable onFail still fails the whole card.
+reopen --stage KEY (default the first stage) resets a chain so it can run again. Cards
+created without stages keep the old single-implicit-stage behaviour, stored blob included.
+
+## Role resolution
+
+A role is a free string, never an enum, so resolving one must never block a card. show
+prints where the role came from:
+
+~~~bash
+$ hive-tasks show ship-auth-1a2b
+  role-source: default (adapter dsh, model -)
+~~~
+
+resolveRole(repo, name) tries three tiers and never throws:
+
+1. repo: .hive/roles.yaml (the same file the runner reads) has an entry for the name; its
+   adapter, model and prompt file are used;
+2. default: a built-in role (coder, tester, reviewer, researcher, planner, worker, queen)
+   gets adapter dsh, model null and .hive/roles/<name>.md as the prompt when it exists;
+3. synthetic: any other name gets a generated generic contract that mentions the name and
+   the current stage key.
+
+show --json returns the whole resolution as roleResolved ({ name, source, adapter, model,
+prompt, args, stage }) plus roleSource, so a runner or supervisor can consume it directly;
+claim never refuses a card because its role is not configured.
 
 ## Works with
 

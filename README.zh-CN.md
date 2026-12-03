@@ -14,7 +14,7 @@ refs/hive/v1/tasks      -> 一棵树
 
 没有服务端、没有数据库、没有队列进程。认领就是对这个 ref 的一次 CAS，所以只有一个 agent 能赢；它要碰的路径同时在 [hive-consensus](https://github.com/d86e/hive-consensus) 里被租下。
 
-> 约 700 行 · 零依赖 · git >= 2.40
+> 约 1,400 行 · 零依赖 · git >= 2.40
 
 **给谁用**：已经在用 hive 协调的 agent 团队；发任务的 queen；需要一个稳定列表而不是一段对话的调度器。
 
@@ -64,18 +64,19 @@ token-tests-ba66                  pending  tester     token 测试
 
 | 命令 | 效果 |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] | 建卡；--review-of 挂到它要评审的卡上 |
+| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 建卡；--review-of 挂到它要评审的卡上；--stage/--stages 建阶段链 |
 | list [--state S] [--role R] [--json] | 所有卡 |
+| show <id> [--json] | 单张卡、它的阶段链，以及解析到的角色来源 |
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 卡，按优先级、再按时间排序 |
 | next [--role R] | 只给最优的那一张 |
 | claim <id> --agent A [--ttl 5m] | 先卡片 CAS，再对 scope 拿 hive 租约 |
 | renew <id> [--ttl 5m] | 续期认领，长任务不会被抢 |
-| done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放租约、记录 resultCommit；--verify 先跑验收命令 |
+| done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放租约、记录 resultCommit；带阶段的卡会打开下一阶段；--verify 先跑当前阶段的验收 |
 | plan --file plan.json | 一次事务创建整棵依赖树 |
-| fail <id> --reason R | 失败是数据：attempt 保留 |
-| retry <id> | failed 或 blocked 回到 pending |
+| fail <id> --reason R | 失败是数据：attempt 保留；阶段有已 done 的 onFail 目标时改为回退 |
+| retry <id> [--stage KEY] | failed 或 blocked 回到 pending（或把链复位到 KEY） |
 | block <id> --reason R / unblock <id> | 挂起而不丢卡 |
-| reopen <id> [--reason R] [--agent A] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约 |
+| reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的租约；带阶段的卡复位到 KEY（默认第一阶段） |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、路径忙）。
 
@@ -143,6 +144,54 @@ $ hive-tasks add --title "评审 auth" --role reviewer --review-of auth-takes-an
 reviewOf 会存进卡里，同时把上游 id 补进 after——实现 done 之前评审卡不会 ready。评审
 失败时上游卡自动重开（attempt + 1，reason "test failed: ..."），评审卡自己变 failed，
 可以 retry；评审通过则不动上游。
+
+## 阶段链
+
+一张卡可以带一条有序的阶段链，每个阶段有自己的角色、可选验收命令和可选 onFail 目标：
+
+~~~bash
+$ hive-tasks add --title "上线 auth" --stage coder --stage tester:"npm test" --stage reviewer
+$ hive-tasks claim ship-auth-1a2b --agent agent-A     # coder 阶段
+$ hive-tasks done ship-auth-1a2b                      # 本阶段完成，下一阶段打开，卡仍是 pending
+$ hive-tasks ready --role tester                      # 同一张卡，现在路由给 tester
+~~~
+
+done 只把当前阶段标 done 并打开下一阶段：释放认领、不释放整卡；只有最后一个阶段结束才
+把整卡置 done。claim 只接受当前 pending 阶段，所以两个 agent 不会同时跑两个阶段。
+--stages FILE 用一段 JSON 数组一次写出显式 key、每阶段验收和 onFail：
+
+~~~json
+[
+  { "key": "code", "role": "coder" },
+  { "key": "test", "role": "tester", "onFail": "code" }
+]
+~~~
+
+带 onFail 的阶段失败、且目标阶段已 done 时，链会回退：目标及其后的阶段重新变 pending，
+attempt + 1，卡片回到更早角色的队列，而不是整卡失败。没有可用 onFail 时 fail 仍然让
+整卡失败。reopen --stage KEY（默认第一个阶段）可以把链复位重跑。不带阶段的卡保持原来的
+「单隐式阶段」行为，连存下来的 blob 都不变。
+
+## 角色解析
+
+角色是自由字符串，不是枚举，所以解析角色永远不会阻塞一张卡。show 会打出角色来源：
+
+~~~bash
+$ hive-tasks show ship-auth-1a2b
+  role-source: default (adapter dsh, model -)
+~~~
+
+resolveRole(repo, name) 依次尝试三级回退，且永不抛错：
+
+1. repo：.hive/roles.yaml（runner 读的同一个文件）里有该角色，取它的 adapter、model
+   和 prompt 文件；
+2. default：内置角色（coder、tester、reviewer、researcher、planner、worker、queen）
+   用 adapter dsh、model null，prompt 取 .hive/roles/<name>.md（若存在）；
+3. synthetic：其他任何名字生成一个通用契约，带上名字和当前阶段 key。
+
+show --json 会把完整解析结果放在 roleResolved（{ name, source, adapter, model, prompt,
+args, stage }）里，并附带 roleSource，runner / supervisor 可以直接消费；claim 不会因为
+角色没配置就拒绝任何卡。
 
 ## 和谁配合
 

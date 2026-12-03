@@ -5,6 +5,21 @@ import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { listRaw, mutate, readTask } from "./store.js";
 import { create, isReady, isReclaimable, order, reopenPatch, transition } from "./task.js";
+import {
+  advanceStage,
+  currentStage,
+  failStage,
+  isStaged,
+  matchesRole,
+  normalizeStages,
+  resetStage,
+  stageIndex,
+  stageRole,
+  stageStatePatch,
+  stageView,
+  stagesFromFlags,
+} from "./stage.js";
+import { resolveRole } from "./role.js";
 import { addVerdict, claimLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
 import { append } from "./events.js";
 
@@ -17,8 +32,9 @@ const USAGE = [
   "  hive-tasks init                                  create .hive/ and the AGENTS.md section",
   "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--review-of ID]",
   "                    [--tag T] [--priority N] [--goal G] [--acceptance CMD]",
+  "                    [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]",
   "  hive-tasks list [--json] [--state S] [--role R]",
-  "  hive-tasks show <id> [--json]",
+  "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
   "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then hive leases",
@@ -26,9 +42,11 @@ const USAGE = [
   "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction",
   "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
   "  hive-tasks fail <id> --reason R",
-  "  hive-tasks retry <id>",
+  "  hive-tasks retry <id> [--stage KEY]",
   "  hive-tasks block <id> --reason R | unblock <id>",
-  "  hive-tasks reopen <id> [--reason R] [--agent A]   any state back to pending, attempt+1",
+  "  hive-tasks reopen <id> [--reason R] [--agent A] [--stage KEY]",
+  "                                      any state back to pending, attempt+1; a staged card",
+  "                                      resets to KEY (default the first stage)",
   "",
   "ENVIRONMENT",
   "  HIVE_AGENT=name   identity used for claims",
@@ -46,7 +64,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], after: [], tags: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, reviewOf: null };
+  const out = { args: [], scopes: [], after: [], tags: [], stageArgs: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -58,6 +76,8 @@ function parse(argv) {
     else if (arg === "--acceptance") out.acceptance = value(argv, i++, arg);
     else if (arg === "--verify") out.verify = true;
     else if (arg === "--file") out.file = value(argv, i++, arg);
+    else if (arg === "--stages") out.stagesFile = value(argv, i++, arg);
+    else if (arg === "--stage") out.stageArgs.push(value(argv, i++, arg));
     else if (arg === "--reason") out.reason = value(argv, i++, arg);
     else if (arg === "--agent") out.agent = value(argv, i++, arg);
     else if (arg === "--ttl") out.ttl = value(argv, i++, arg);
@@ -102,12 +122,60 @@ function byId(tasks) {
   return new Map(tasks.map((task) => [task.id, task]));
 }
 
+/** The target key of a retry/reopen --stage flag (the last one wins). */
+function stageTarget(options) {
+  return options.stageArgs.length ? options.stageArgs[options.stageArgs.length - 1] : null;
+}
+
 function readyList(repo, tasks, { role } = {}) {
   const free = readMode(repo) === "free";
   const map = byId(tasks);
   return tasks
-    .filter((task) => (!role || task.role === role) && isReady(task, map, { modeFree: free }))
+    .filter((task) => matchesRole(task, role) && isReady(task, map, { modeFree: free }))
     .sort(order);
+}
+
+/** JSON/print view of a card: stages, stage and stageState are always present. */
+function viewTask(task) {
+  return { ...task, ...stageView(task) };
+}
+
+function printTask(task, json, extra = {}, extraLines = []) {
+  if (json) return process.stdout.write(JSON.stringify({ ...viewTask(task), ...extra }, null, 2) + "\n");
+  const indent = "  ";
+  process.stdout.write(task.id + "  [" + task.state + "]  " + task.title + "\n");
+  process.stdout.write(indent + "role: " + task.role + "   owner: " + (task.owner || "-") + "   attempt: " + task.attempt + "\n");
+  if (isStaged(task)) {
+    const stage = currentStage(task);
+    const parts = ["stage: " + task.stage + " (" + task.stageState + ")   stage-role: " + (stage ? stage.role : "-")];
+    if (stage && stage.acceptance) parts.push("acceptance: " + stage.acceptance);
+    process.stdout.write(indent + parts.join("   ") + "\n");
+    if (task.stages.length > 1) {
+      process.stdout.write(indent + "chain: " + task.stages.map((entry) => entry.key + ":" + entry.state).join(" -> ") + "\n");
+    }
+  }
+  if (task.scope.length) process.stdout.write(indent + "scope: " + task.scope.join(", ") + "\n");
+  if (task.after.length) process.stdout.write(indent + "after: " + task.after.join(", ") + "\n");
+  if (task.reviewOf) process.stdout.write(indent + "review-of: " + task.reviewOf + "\n");
+  if (task.goal) process.stdout.write(indent + "goal: " + task.goal + "\n");
+  for (const line of extraLines) process.stdout.write(indent + line + "\n");
+}
+
+function readStagesFile(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    throw new Error("could not read stages file: " + file);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("stages file is not valid JSON: " + file);
+  }
+  if (!Array.isArray(parsed)) throw new Error("stages file must be a JSON array");
+  return parsed;
 }
 
 function publishPresence(repo, { agent, task, state, files }) {
@@ -117,17 +185,6 @@ function publishPresence(repo, { agent, task, state, files }) {
   const blob = out(["hash-object", "-w", "--stdin"], { cwd: repo.top, input: JSON.stringify(value) });
   const current = git(["rev-parse", "--verify", "--quiet", ref], { cwd: repo.top, allowFail: true }).stdout.trim();
   git(["update-ref", ref, blob, current || "0".repeat(blob.length)], { cwd: repo.top, allowFail: true });
-}
-
-function printTask(task, json) {
-  if (json) return process.stdout.write(JSON.stringify(task, null, 2) + "\n");
-  const indent = "  ";
-  process.stdout.write(task.id + "  [" + task.state + "]  " + task.title + "\n");
-  process.stdout.write(indent + "role: " + task.role + "   owner: " + (task.owner || "-") + "   attempt: " + task.attempt + "\n");
-  if (task.scope.length) process.stdout.write(indent + "scope: " + task.scope.join(", ") + "\n");
-  if (task.after.length) process.stdout.write(indent + "after: " + task.after.join(", ") + "\n");
-  if (task.reviewOf) process.stdout.write(indent + "review-of: " + task.reviewOf + "\n");
-  if (task.goal) process.stdout.write(indent + "goal: " + task.goal + "\n");
 }
 
 function run(argv) {
@@ -158,17 +215,23 @@ function run(argv) {
     const keys = new Map();
     const drafts = plan.map((entry) => {
       if (!entry || !entry.title) fail("every plan entry needs a title", 2);
-      const task = create({
-        title: entry.title,
-        goal: entry.goal,
-        role: entry.role,
-        scope: entry.scope || [],
-        after: [],
-        priority: entry.priority,
-        tags: entry.tags || [],
-        acceptance: entry.acceptance || "",
-        createdBy: options.agent || process.env.HIVE_AGENT || "planner",
-      });
+      let task;
+      try {
+        task = create({
+          title: entry.title,
+          goal: entry.goal,
+          role: entry.role,
+          scope: entry.scope || [],
+          after: [],
+          priority: entry.priority,
+          tags: entry.tags || [],
+          acceptance: entry.acceptance || "",
+          createdBy: options.agent || process.env.HIVE_AGENT || "planner",
+          stages: entry.stages,
+        });
+      } catch (error) {
+        fail(error.message, 2);
+      }
       if (entry.key) keys.set(entry.key, task.id);
       return { entry, task };
     });
@@ -209,11 +272,15 @@ function run(argv) {
     if (!id) fail("reopen needs a task id", 2);
     const agent = options.agent || process.env.HIVE_AGENT || "unknown";
     const reason = options.reason || "reopened";
+    const target = stageTarget(options);
     const current = readTask(repo, id);
     if (!current) fail("no such task: " + id, 2);
+    if (target && !isStaged(current)) fail("--stage only applies to a card with stages", 2);
+    if (target && isStaged(current) && stageIndex(current, target) < 0) fail("no such stage: " + target, 2);
 
-    // Idempotent: a card that is already pending is left untouched.
-    if (current.state === "pending") {
+    // Legacy cards keep the idempotent no-op. A staged card always resets to
+    // the requested stage (default the first), so a chain can be re-run.
+    if (!isStaged(current) && current.state === "pending") {
       append(repo, { actor: agent, kind: "reopen", task: id, reason, noop: true });
       return printTask(current, options.json);
     }
@@ -225,9 +292,14 @@ function run(argv) {
       reopened = null;
       const task = byId(tasks).get(id);
       if (!task) throw new Error("no such task: " + id);
-      if (task.state === "pending") return null;
+      if (!isStaged(task) && task.state === "pending") return null;
       previous = task;
-      reopened = transition(task, "pending", reopenPatch(task, reason));
+      if (isStaged(task)) {
+        const reset = resetStage(task, target);
+        reopened = transition(task, "pending", { ...reopenPatch(task, reason), ...reset.patch });
+      } else {
+        reopened = transition(task, "pending", reopenPatch(task, reason));
+      }
       return tasks.map((entry) => (entry.id === id ? reopened : entry));
     });
     if (!result.ok) fail("could not reopen " + id);
@@ -239,13 +311,21 @@ function run(argv) {
 
     // A claimed card may still hold hive leases; release exactly the claim we reset.
     if (previous.state === "claimed") releaseLeases(repo, { paths: previous.scope, agent: previous.owner || agent });
-    append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt });
+    append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt, stage: isStaged(reopened) ? reopened.stage : undefined });
     return printTask(reopened, options.json);
   }
 
   if (command === "add") {
     if (!options.title) fail("--title is required", 2);
     if (options.reviewOf && !readTask(repo, options.reviewOf)) fail("no such task: " + options.reviewOf, 2);
+    if (options.stageArgs.length && options.stagesFile) fail("use --stage or --stages, not both", 2);
+    let stages = null;
+    try {
+      if (options.stagesFile) stages = normalizeStages(readStagesFile(options.stagesFile));
+      else if (options.stageArgs.length) stages = stagesFromFlags(options.stageArgs);
+    } catch (error) {
+      fail(error.message, 2);
+    }
     const after = [...options.after];
     if (options.reviewOf && !after.includes(options.reviewOf)) after.push(options.reviewOf);
     const task = create({
@@ -259,6 +339,7 @@ function run(argv) {
       acceptance: options.acceptance || "",
       reviewOf: options.reviewOf,
       createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
+      stages,
     });
     const result = mutate(repo, (tasks) => {
       const ids = byId(tasks);
@@ -266,7 +347,7 @@ function run(argv) {
       return [...tasks, task];
     });
     if (!result.ok) fail("could not write the task board (too much contention)");
-    append(repo, { actor: task.createdBy, kind: "task_add", task: task.id });
+    append(repo, { actor: task.createdBy, kind: "task_add", task: task.id, stages: isStaged(task) ? task.stages.length : undefined });
     return printTask(task, options.json);
   }
 
@@ -275,12 +356,18 @@ function run(argv) {
     const selected = command === "ready"
       ? readyList(repo, tasks, { role: options.role })
       : tasks
-          .filter((task) => (!options.state || task.state === options.state) && (!options.role || task.role === options.role))
+          .filter((task) => (!options.state || task.state === options.state) && matchesRole(task, options.role))
           .sort(order);
     const limited = options.limit ? selected.slice(0, options.limit) : selected;
-    if (options.json) return process.stdout.write(JSON.stringify(limited, null, 2) + "\n");
+    if (options.json) {
+      const rows = limited.map((task) => {
+        const view = viewTask(task);
+        return command === "ready" ? { ...view, readyRole: stageRole(task) } : view;
+      });
+      return process.stdout.write(JSON.stringify(rows, null, 2) + "\n");
+    }
     if (limited.length === 0) return process.stdout.write(command === "ready" ? "Nothing ready.\n" : "No tasks.\n");
-    for (const task of limited) process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + task.role.padEnd(11) + task.title + "\n");
+    for (const task of limited) process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + "\n");
     return;
   }
 
@@ -291,7 +378,7 @@ function run(argv) {
       else process.stdout.write("Nothing ready.\n");
       return;
     }
-    return printTask(first, options.json);
+    return printTask(first, options.json, { readyRole: stageRole(first) });
   }
 
   if (command === "show") {
@@ -299,7 +386,10 @@ function run(argv) {
     if (!id) fail("show needs a task id", 2);
     const task = readTask(repo, id);
     if (!task) fail("no such task: " + id, 2);
-    return printTask(task, options.json);
+    const active = stageRole(task);
+    const resolved = resolveRole(repo, active, isStaged(task) ? task.stage : {});
+    const lines = ["role-source: " + resolved.source + " (adapter " + resolved.adapter + ", model " + (resolved.model || "-") + ")"];
+    return printTask(task, options.json, { roleSource: resolved.source, roleResolved: resolved }, lines);
   }
 
   if (command === "claim") {
@@ -307,6 +397,7 @@ function run(argv) {
     if (!id) fail("claim needs a task id", 2);
     const agent = identity(repo, options.agent);
     const ttlMs = parseTtl(options.ttl);
+    const stageOf = (task) => (isStaged(task) ? " at stage " + task.stage : "");
 
     const preview = readTask(repo, id);
     if (!preview) fail("no such task: " + id, 2);
@@ -314,7 +405,10 @@ function run(argv) {
       fail("mode is freeze: only fix-tagged cards may be claimed (use --force to override)", 2);
     }
     const reclaim = isReclaimable(preview);
-    if (preview.state !== "pending" && !reclaim) fail("task " + id + " is " + preview.state, 2);
+    if (preview.state !== "pending" && !reclaim) fail("task " + id + " is " + preview.state + stageOf(preview), 2);
+    if (isStaged(preview) && preview.stageState !== "pending" && !(preview.stageState === "claimed" && reclaim)) {
+      fail("task " + id + " stage " + preview.stage + " is " + preview.stageState, 2);
+    }
     if (!isReady(preview, byId(board(repo)), { modeFree: true })) fail("task " + id + " is not ready (dependencies or mode)", 2);
 
     let claimed = null;
@@ -323,14 +417,20 @@ function run(argv) {
         const map = byId(tasks);
         const task = map.get(id);
         if (!task) throw new Error("no such task: " + id);
-        if (task.state !== "pending" && !isReclaimable(task)) throw new Error("task " + id + " is " + task.state);
+        const canReclaim = isReclaimable(task);
+        if (task.state !== "pending" && !canReclaim) throw new Error("task " + id + " is " + task.state + stageOf(task));
+        if (isStaged(task) && task.stageState !== "pending" && !(task.stageState === "claimed" && canReclaim)) {
+          throw new Error("task " + id + " stage " + task.stage + " is " + task.stageState);
+        }
         if (!isReady(task, map, { modeFree: true })) throw new Error("task " + id + " is not ready (dependencies or mode)");
-        claimed = transition(task, "claimed", {
+        const patch = {
           owner: agent,
           attempt: (task.attempt || 0) + 1,
           reason: null,
           claimedUntil: new Date(Date.now() + ttlMs).toISOString(),
-        });
+          ...stageStatePatch(task, "claimed"),
+        };
+        claimed = transition(task, "claimed", patch);
         return tasks.map((entry) => (entry.id === id ? claimed : entry));
       });
     } catch (error) {
@@ -342,13 +442,16 @@ function run(argv) {
     const leases = claimLeases(repo, { paths: claimed.scope, agent, ttlMs, taskId: claimed.id });
     if (leases.granted === false) {
       const holder = leases.denied[0];
-      mutate(repo, (tasks) => tasks.map((entry) => (entry.id === id ? transition(entry, "pending", { owner: null, reason: "lease held by " + holder.agent }) : entry)));
+      mutate(repo, (tasks) => tasks.map((entry) => {
+        if (entry.id !== id) return entry;
+        return transition(entry, "pending", { owner: null, claimedUntil: null, reason: "lease held by " + (holder ? holder.agent : "another agent"), ...stageStatePatch(entry, "pending") });
+      }));
       const detail = holder ? " (" + holder.agent + " holds " + holder.key + ")" : "";
       fail("could not claim " + id + ": path busy" + detail, 2);
     }
 
     publishPresence(repo, { agent, task: claimed, state: "working", files: claimed.scope });
-    append(repo, { actor: agent, kind: "task_claim", task: claimed.id, attempt: claimed.attempt });
+    append(repo, { actor: agent, kind: "task_claim", task: claimed.id, attempt: claimed.attempt, stage: isStaged(claimed) ? claimed.stage : undefined });
     return printTask(claimed, options.json);
   }
 
@@ -358,40 +461,111 @@ function run(argv) {
     const agent = options.agent || process.env.HIVE_AGENT || "unknown";
     const current = readTask(repo, id);
     if (!current) fail("no such task: " + id, 2);
+    const target = stageTarget(options);
+    if (target && command !== "retry") fail("--stage only applies to retry and reopen", 2);
+    if (target && !isStaged(current)) fail("--stage only applies to a card with stages", 2);
+    if (target && isStaged(current) && stageIndex(current, target) < 0) fail("no such stage: " + target, 2);
 
     if ((command === "done" || command === "fail") && current.state !== "claimed") fail("task " + id + " is " + current.state + ", not claimed", 2);
+    if ((command === "done" || command === "fail") && isStaged(current) && current.stageState !== "claimed") fail("task " + id + " stage " + current.stage + " is " + current.stageState + ", not claimed", 2);
     if (command === "retry" && current.state !== "failed" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not failed or blocked", 2);
     if (command === "unblock" && current.state !== "blocked") fail("task " + id + " is " + current.state + ", not blocked", 2);
 
     if (command === "done" && options.verify) {
-      if (!current.acceptance) fail("task " + id + " has no acceptance command", 2);
-      const run = spawnSync("sh", ["-c", current.acceptance], { cwd: repo.top, encoding: "utf8" });
-      if (run.stdout) process.stdout.write(run.stdout);
-      if (run.stderr) process.stderr.write(run.stderr);
-      if (run.status !== 0) fail("acceptance failed for " + id, 1);
+      const acceptance = isStaged(current) ? ((currentStage(current) || {}).acceptance || current.acceptance) : current.acceptance;
+      if (!acceptance) fail("task " + id + " has no acceptance command", 2);
+      const runVerify = spawnSync("sh", ["-c", acceptance], { cwd: repo.top, encoding: "utf8" });
+      if (runVerify.stdout) process.stdout.write(runVerify.stdout);
+      if (runVerify.stderr) process.stderr.write(runVerify.stderr);
+      if (runVerify.status !== 0) fail("acceptance failed for " + id, 1);
     }
 
     const head = git(["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: repo.top, allowFail: true }).stdout.trim();
-    const targetState = command === "done" ? "done" : command === "fail" ? "failed" : command === "block" ? "blocked" : "pending";
-    const patch = {
-      owner: null,
-      verdict: command === "done" ? (options.verdict || null) : current.verdict,
-      reason: options.reason || null,
-      resultCommit: command === "done" ? (options.sha || head || null) : current.resultCommit,
-      claimedUntil: null,
-    };
+
+    // Build the transition from the card as it is inside the CAS, so two
+    // writers cannot advance the same stage twice.
+    function planCommand(task) {
+      if (command === "done") {
+        if (isStaged(task)) {
+          if (task.stageState !== "claimed") throw new Error("task " + id + " stage " + task.stage + " is " + task.stageState + ", not claimed");
+          const advanced = advanceStage(task);
+          const events = [{ kind: "stage_done", stage: task.stage }];
+          if (advanced.nextStage) events.push({ kind: "stage_advanced", from: task.stage, stage: advanced.nextStage });
+          return {
+            targetState: advanced.finished ? "done" : "pending",
+            nextStage: advanced.nextStage,
+            patch: {
+              owner: null,
+              claimedUntil: null,
+              reason: null,
+              resultCommit: options.sha || head || null,
+              verdict: advanced.finished ? (options.verdict || null) : task.verdict,
+              ...advanced.patch,
+            },
+            events,
+          };
+        }
+        return {
+          targetState: "done",
+          nextStage: null,
+          patch: { owner: null, claimedUntil: null, reason: options.reason || null, verdict: options.verdict || null, resultCommit: options.sha || head || null },
+          events: [],
+        };
+      }
+      if (command === "fail") {
+        if (isStaged(task)) {
+          const failed = failStage(task, "failed");
+          const events = [{ kind: "stage_failed", stage: failed.from, state: "failed" }];
+          if (failed.rewound) events.push({ kind: "stage_rewound", from: failed.from, stage: failed.to, attempt: (task.attempt || 0) + 1 });
+          return {
+            targetState: failed.rewound ? "pending" : "failed",
+            nextStage: null,
+            patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...failed.patch },
+            events,
+          };
+        }
+        return { targetState: "failed", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
+      }
+      if (command === "block") {
+        if (isStaged(task)) {
+          const blocked = failStage(task, "blocked");
+          const events = blocked.rewound ? [{ kind: "stage_rewound", from: blocked.from, stage: blocked.to, attempt: (task.attempt || 0) + 1 }] : [];
+          return {
+            targetState: blocked.rewound ? "pending" : "blocked",
+            nextStage: null,
+            patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...blocked.patch },
+            events,
+          };
+        }
+        return { targetState: "blocked", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
+      }
+      if (command === "retry") {
+        if (isStaged(task)) {
+          const reset = resetStage(task, target || task.stage);
+          return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...reset.patch }, events: [] };
+        }
+        return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
+      }
+      // unblock
+      if (isStaged(task)) {
+        return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null, ...stageStatePatch(task, "pending") }, events: [] };
+      }
+      return { targetState: "pending", nextStage: null, patch: { owner: null, claimedUntil: null, reason: options.reason || null }, events: [] };
+    }
 
     // A review card that fails sends its upstream card back to pending, so a
     // rejected implementation becomes claimable again with a fresh attempt.
     const upstreamReason = reviewFailureReason(options.reason);
     let upstreamReopened = null;
+    let outcome = null;
     const result = mutate(repo, (tasks) => {
       const map = byId(tasks);
       const task = map.get(id);
       if (!task) throw new Error("no such task: " + id);
-      const next = transition(task, targetState, patch);
+      outcome = planCommand(task);
+      const next = transition(task, outcome.targetState, outcome.patch);
       upstreamReopened = null;
-      if (command === "fail" && task.reviewOf) {
+      if (command === "fail" && outcome.targetState === "failed" && task.reviewOf) {
         const upstream = map.get(task.reviewOf);
         if (upstream && upstream.state === "done") {
           upstreamReopened = transition(upstream, "pending", reopenPatch(upstream, upstreamReason));
@@ -409,15 +583,23 @@ function run(argv) {
     if (command === "done" && options.verdict && options.sha) {
       addVerdict(repo, { sha: options.sha, result: options.verdict });
     }
-    publishPresence(repo, { agent, task: current, state: targetState === "done" ? "idle" : "working", files: [] });
-    append(repo, { actor: agent, kind: "task_" + command, task: id, reason: options.reason || undefined });
-    if (command === "fail" && current.reviewOf) {
+    publishPresence(repo, { agent, task: current, state: outcome.targetState === "done" ? "idle" : "working", files: [] });
+    append(repo, { actor: agent, kind: "task_" + command, task: id, reason: options.reason || undefined, stage: isStaged(current) ? current.stage : undefined });
+    for (const event of outcome.events) append(repo, { actor: agent, task: id, ...event });
+    if (command === "fail" && current.reviewOf && outcome.targetState === "failed") {
       if (upstreamReopened) {
         append(repo, { actor: agent, kind: "reopen", task: upstreamReopened.id, from: "done", reason: upstreamReason, attempt: upstreamReopened.attempt, via: "review_failed" });
       }
       append(repo, { actor: agent, kind: "review_failed", task: id, reviewOf: current.reviewOf, reopened: Boolean(upstreamReopened), reason: options.reason || undefined });
     }
-    return printTask(readTask(repo, id), options.json);
+
+    const finalCard = readTask(repo, id);
+    const lines = [];
+    if (command === "done" && isStaged(current)) {
+      lines.push(outcome.nextStage ? "next stage: " + outcome.nextStage + " (card stays pending)" : "stage chain complete");
+    }
+    const extra = command === "done" ? { nextStage: outcome.nextStage } : {};
+    return printTask(finalCard, options.json, extra, lines);
   }
 
   if (command === "stats") {

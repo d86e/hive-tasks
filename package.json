@@ -1,7 +1,7 @@
 {
   "name": "hive-tasks",
-  "version": "1.3.0",
-  "description": "Task cards for agent teams: one git tree behind one ref, with a state machine, dependencies and hive leases.",
+  "version": "1.4.0",
+  "description": "Task cards for agent teams: one git tree behind one ref, with a state machine, optional stage chains, role resolution, dependencies and hive leases.",
   "type": "module",
   "bin": {
     "hive-tasks": "bin/hive-tasks.js"
@@ -27,6 +27,7 @@
     "agents",
     "tasks",
     "queue",
+    "stages",
     "coordination",
     "multi-agent",
     "ai-agents",

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { initialStageFields, isStageReady } from "./stage.js";
 
 export const STATES = ["pending", "claimed", "done", "failed", "blocked"];
 export const ROLES = ["coder", "tester", "reviewer", "researcher", "planner", "worker"];
@@ -20,15 +21,16 @@ export function now() {
   return new Date().toISOString();
 }
 
-export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf }) {
+export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages }) {
   if (!title || !title.trim()) throw new Error("title is required");
   const time = now();
-  return {
+  const firstRole = Array.isArray(stages) && stages[0] ? stages[0].role : null;
+  const task = {
     v: 1,
     id: newId(title),
     title: title.trim(),
     goal: goal || "",
-    role: role || "worker",
+    role: role || firstRole || "worker",
     scope: scope || [],
     after: after || [],
     state: "pending",
@@ -46,6 +48,10 @@ export function create({ title, goal, role, scope, after, priority, createdBy, t
     createdAt: time,
     updatedAt: time,
   };
+  // A card without stages is untouched: no stage fields are stored at all, so
+  // 1.3.0 blobs and 1.4.0 legacy blobs are identical.
+  if (stages && stages.length > 0) Object.assign(task, initialStageFields(stages));
+  return task;
 }
 
 /** A claimed card whose claim expired can be taken over by the next agent. */
@@ -62,11 +68,14 @@ function depsDone(task, byId) {
 /**
  * Ready = pending (or a reclaimable claim), dependencies done, and allowed by mode:
  * in freeze only tags include "fix", because the fix itself must be able to run.
+ * A staged card is additionally ready only when its current stage is open
+ * (pending, or claimed and expired so it can be recovered).
  */
 export function isReady(task, byId, { modeFree = true, now = Date.now() } = {}) {
   const claimable = task.state === "pending" || isReclaimable(task, now);
   if (!claimable) return false;
   if (!depsDone(task, byId)) return false;
+  if (!isStageReady(task, now)) return false;
   if (modeFree) return true;
   return Array.isArray(task.tags) && task.tags.includes("fix");
 }

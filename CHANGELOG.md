@@ -4,6 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-04
+
+### Added
+
+- Stage chains: add accepts repeated --stage ROLE[:ACCEPTANCE] flags and a --stages
+  FILE JSON array. A card can carry an ordered chain of stages (key, role, acceptance,
+  onFail, runtime state) plus the current stage and its stageState.
+- done on a non-final stage marks that stage done, opens the next stage (owner cleared,
+  leases released) and keeps the card pending; only the last stage finishes the card.
+  done returns nextStage. claim accepts only the current pending stage, while an expired
+  claim is still reclaimable.
+- fail/block mark the current stage failed/blocked. When the stage has an onFail target
+  that is done, the chain rewinds to it (target pending, attempt + 1, card ready again)
+  instead of failing the whole card; without a usable target the old whole-card failure
+  semantics apply. retry and reopen accept --stage KEY; reopen defaults to the first
+  stage and resets a chain so it can run again. done --verify runs the current stage's
+  acceptance command.
+- Events: stage_done, stage_failed, stage_advanced and stage_rewound.
+- Role resolution: resolveRole(repo, name) in src/role.js falls back repo (.hive/
+  roles.yaml) -> built-in (adapter dsh, model null, .hive/roles/<name>.md prompt) ->
+  synthetic generic contract carrying the name and stage key. It never throws and
+  returns a stable shape ({ name, source, adapter, model, prompt, args, stage }).
+  show prints the resolved source (repo|default|synthetic); show --json adds
+  roleResolved/roleSource; claim is never refused because a role is unconfigured.
+
+### Changed
+
+- list/ready/show JSON always carries stages, stage and stageState. A card created
+  without stages reads as stages: [], stage: null, stageState: null; its stored blob and
+  every legacy transition are unchanged.
+- ready/list role filtering follows the current stage role for staged cards, and ready
+  JSON adds readyRole (the role that should pick the card up).
+
+### Tests
+
+- 34 node:test scenarios: the original 24 unchanged, plus test/stages.test.mjs covering
+  chain advance, cross-role routing, onFail rewind, reopen --stage, claim gating, legacy
+  cards, the three-tier resolveRole fallback, show role source and per-stage acceptance.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added
@@ -85,6 +124,7 @@ All notable changes to this project are documented here. The format follows
 - SPEC.md and RFC-0001 (why one tree, why the queue is derived).
 - 9 node:test scenarios, including two concurrent claims.
 
+[1.4.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.4.0
 [1.3.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.3.0
 [1.1.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.1.0
 [1.0.0]: https://github.com/d86e/hive-tasks/releases/tag/v1.0.0

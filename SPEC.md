@@ -1,6 +1,6 @@
-# hive-tasks protocol (draft)
+# hive-tasks protocol
 
-Status: draft, not implemented. Target: 1.0.0.
+Status: implemented, 1.4.0. Protocol version v1 (card blobs keep `v: 1`).
 
 ## 1. Scope
 
@@ -10,18 +10,19 @@ defines:
 - where a task lives (a git ref, same namespace family as hive);
 - the task blob and its state machine;
 - how a task is claimed, finished and failed, with compare-and-swap;
+- optional stage chains, so one card can move across roles without being released;
 - what "ready" means, and the CLI surface a dispatcher consumes.
 
-It does not start agents, split goals, run tests, or store patches.
+It does not start agents, split goals, run tests, or store patches. It never starts a
+process and never calls a model: role resolution returns a description a dispatcher can
+use.
 
 ## 2. Namespace
 
 The whole board is one git tree, behind one ref:
 
-```
-refs/hive/v1/tasks          -> tree
-  <id>                      -> blob (the task JSON)
-```
+    refs/hive/v1/tasks          -> tree
+      <id>                      -> blob (the task JSON)
 
 <id> is the tree entry name: a short slug, lowercase letters, digits and dashes, 4 to
 40 characters, generated from the title and a random suffix (for example
@@ -40,12 +41,10 @@ wins and the other retries. For a work queue that is the behavior we want.
 
 Implementation sketch (plumbing, no working tree involved):
 
-```bash
-GIT_INDEX_FILE=tmp git read-tree refs/hive/v1/tasks      # or an empty tree at first
-GIT_INDEX_FILE=tmp git update-index --add --cacheinfo 100644,<blob>,<id>
-GIT_INDEX_FILE=tmp git write-tree                        # new tree
-git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
-```
+    GIT_INDEX_FILE=tmp git read-tree refs/hive/v1/tasks      # or an empty tree at first
+    GIT_INDEX_FILE=tmp git update-index --add --cacheinfo 100644,<blob>,<id>
+    GIT_INDEX_FILE=tmp git write-tree                        # new tree
+    git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 
 ## 3. Task blob
 
@@ -71,26 +70,63 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
   "reviewOf": null,
   "createdBy": "queen",
   "createdAt": "2026-12-03T15:00:00.000Z",
-  "updatedAt": "2026-12-03T15:00:00.000Z"
+  "updatedAt": "2026-12-03T15:00:00.000Z",
+
+  "stages": [
+    { "key": "code", "role": "coder", "acceptance": "npm test", "state": "done" },
+    { "key": "review", "role": "reviewer", "onFail": "code", "state": "pending" }
+  ],
+  "stage": "review",
+  "stageState": "pending"
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | goal | what the worker should achieve; free text, no format |
-| role | who may claim: a role name the team agrees on (coder, tester, reviewer, ...) |
+| role | who may claim: a role name the team agrees on (coder, tester, reviewer, ...). For a staged card it is the fallback/display role; routing uses the stage role |
 | scope | paths or resource keys the task expects to touch; used for hive leases. A resource key is any stable string such as resource:port:3000 |
 | after | ids that must be done before this becomes ready |
 | state | see below |
 | owner | agent id while claimed |
-| attempt | incremented on every claim and every reopen; used to stop retry loops |
-| verdict | pass or fail, copied from the hive verdict when done |
+| attempt | incremented on every claim and every reopen, and on an onFail rewind; used to stop retry loops |
+| verdict | pass or fail, copied from the hive verdict when the card itself is done |
 | reason | why the card is in its current state: the text passed to fail, block or reopen, or "test failed: ..." after a review reflow |
 | reviewOf | id of the card this review card tests; the id is also added to after, so the review is ready only when its upstream is done |
 | tags | free labels; "fix" is special (see mode) |
-| acceptance | optional shell command; only run by done --verify |
+| acceptance | optional shell command; used by done --verify when the card has no stages |
 | claimedUntil | expiry of the current claim; a claimed card past it is reclaimable |
-| resultCommit | the commit recorded when the card was done |
+| resultCommit | the commit recorded when the card or its current stage was finished |
+| stages | optional ordered stage chain. Absent or [] means a card without stages |
+| stage | current stage key, or null for a card without stages |
+| stageState | state of the current stage: pending, claimed, done, failed, blocked; null for a card without stages |
+
+Fields at the end are only stored when the card has stages. A card created without
+`--stage`/`--stages` has exactly the 1.3.0 blob: `stages`, `stage` and
+`stageState` are not written, and the JSON view reports `stages: []`, `stage: null`,
+`stageState: null`. That is the "single implicit stage": every command behaves as before.
+
+### 3.1 Stage object
+
+```yaml
+- key: code            # unique inside the card, ^[a-z][a-z0-9-]{0,31}$
+  role: coder          # any string, not enumerated
+  acceptance: "npm test"   # optional, used by done --verify at this stage
+  onFail: code          # optional, the key to rewind to when this stage fails
+  state: pending        # runtime: pending | claimed | done | failed | blocked
+```
+
+| Field | Meaning |
+| --- | --- |
+| key | unique and stable inside the card; the stage identifier |
+| role | free-form role name; resolved to an adapter/model/prompt by the dispatcher (section 7) |
+| acceptance | optional command; done --verify runs the current stage's command before it advances |
+| onFail | optional key of an earlier stage. When this stage fails or is blocked and that target is done, the chain rewinds to it instead of failing the card |
+| state | runtime stage state, maintained by every transition |
+
+Stage state and card state move together for the current stage: a claimed stage means
+card state claimed, a failed stage without a rewind means card state failed, and so on.
+Once a non-final stage is done the card returns to pending while the next stage opens.
 
 ## 4. State machine
 
@@ -111,7 +147,9 @@ git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 card back to pending, clears owner, claimedUntil, resultCommit and verdict, keeps attempt
 and increments it, records reason (default "reopened") and writes a reopen event.
 Reopening a pending card is a no-op (exit 0) and does not change attempt. Reopening a
-claimed card releases its hive leases, so no orphan lease is left behind.
+claimed card releases its hive leases, so no orphan lease is left behind. On a staged
+card reopen always resets the chain (default first stage, --stage KEY selects another),
+including a card that is currently pending.
 
 | From | Command | To | Effect |
 | --- | --- | --- | --- |
@@ -150,9 +188,7 @@ Two claimants therefore cannot both win.
 
 A review card names the card it tests:
 
-```bash
-hive-tasks add --title "review auth" --role reviewer --review-of <upstream-id>
-```
+    hive-tasks add --title "review auth" --role reviewer --review-of <upstream-id>
 
 The CLI stores reviewOf and adds the upstream id to after when it is not there yet, so
 the review card becomes ready only once the upstream is done.
@@ -167,16 +203,65 @@ When the review card fails:
 
 When the review card is done the upstream is not touched: passing the review settles it.
 If the upstream is missing or not done, the review still fails and no upstream is
-reopened; review_failed records reopened: false.
+reopened; review_failed records reopened: false. If a staged review stage rewinds through
+onFail the card does not fail, so the upstream is not reopened.
+
+### 4.2 Stage chains
+
+A stage chain turns one card into an ordered pipeline, each stage owned by a role. This
+is how a single card moves coder -> tester -> reviewer without a new card per role.
+
+Rules:
+
+1. **Current stage only.** claim accepts the card only when its current stage is pending
+   (or when a claim expired, in which case the stage is reclaimed like any claim).
+   done and fail accept only a claimed current stage.
+2. **Advance, do not release.** done marks the current stage done, opens the next stage
+   (pending, owner cleared, leases released) and keeps the card pending. The last stage
+   finishes the card (state done, stageState done). done returns `nextStage` (null when
+   the chain is complete).
+3. **Fail stops or rewinds.** fail/block mark the current stage failed/blocked. If the
+   stage has onFail and that target stage is done, the chain rewinds: the target and all
+   later stages become pending, the current stage stays failed/blocked as history, the
+   card becomes pending and ready again, and attempt is incremented. Without a usable
+   onFail target the whole card becomes failed/blocked, exactly as before.
+4. **Retry and reopen reset stages.** retry resets the failed/blocked stage (or the
+   --stage target) to pending and keeps earlier done stages; reopen resets to the target
+   (default the first stage) and increments attempt.
+5. **Acceptance is per stage.** done --verify runs the current stage acceptance, falling
+   back to the card acceptance when the stage has none.
+6. **Legacy cards are unchanged.** Without stages there is a single implicit stage and
+   every rule in section 4 applies verbatim.
+
+| Card / stageState | Command | Result | Effect |
+| --- | --- | --- | --- |
+| pending / pending | claim | claimed / claimed | owner, leases, attempt + 1; stage state claimed |
+| claimed / claimed | done (more stages) | pending / pending at next | stage done, next pending, owner cleared, leases released; nextStage returned |
+| claimed / claimed | done (last stage) | done / done | stage done; card done; resultCommit/verdict recorded |
+| claimed / claimed | fail, onFail target done | pending / pending at target | stage failed; target..end pending; attempt + 1; card ready again |
+| claimed / claimed | fail, no usable onFail | failed / failed | whole card failed; stage failed |
+| claimed / claimed | block, onFail target done | pending / pending at target | stage blocked; target..end pending; attempt + 1 |
+| claimed / claimed | block, no usable onFail | blocked / blocked | whole card blocked |
+| failed / failed | retry [--stage KEY] | pending / pending at KEY | KEY..end reset to pending, attempt kept |
+| blocked / blocked | unblock | pending / pending at current | current stage pending, attempt kept |
+| blocked / blocked | retry [--stage KEY] | pending / pending at KEY | KEY..end reset to pending, attempt kept |
+| any / any | reopen [--stage KEY] | pending / pending at KEY | KEY..end reset (default first), attempt + 1, leases released |
+| any / any | block | blocked / blocked or rewind | block accepts any state |
 
 ## 5. Ready computation
 
 A task is ready when:
 
-1. state is pending;
+1. state is pending (or a claim expired and is reclaimable);
 2. every id in after exists and is done;
 3. hive mode is free, or the card is tagged "fix" (the fix must be able to run while the
-   pipeline is frozen).
+   pipeline is frozen);
+4. for a staged card: stageState is pending, or claimed with an expired claim so it can
+   be recovered;
+5. when a role filter is given, the role that works the card now matches it: the current
+   stage role for a staged card, the card role otherwise. Without a role filter every
+   ready card is visible; ready/list JSON adds `readyRole` and the text output prints it,
+   so a dispatcher can route without guessing.
 
 A missing dependency id is a data error: report it, do not treat it as satisfied.
 
@@ -187,23 +272,27 @@ see the same order; the claim CAS still gives exactly one winner per card.
 
 ## 6. CLI
 
-```
-hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G] [--review-of ID]
-hive-tasks list [--json] [--state S] [--role R]
-hive-tasks ready [--json] [--limit N] [--role R]
-hive-tasks next [--role R] [--json]      # the single best candidate, or null
-hive-tasks show <id> [--json]
-hive-tasks claim <id> --agent A [--ttl 5m]
-hive-tasks done <id> [--sha S] [--verdict pass|fail]
-hive-tasks fail <id> --reason R
-hive-tasks retry <id>
-hive-tasks block <id> --reason R
-hive-tasks unblock <id>
-hive-tasks reopen <id> [--reason R]
-```
+    hive-tasks add --title T --role coder --scope src/auth.ts [--scope ...] [--after ID]... [--goal G] [--review-of ID]
+                   [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]
+    hive-tasks list [--json] [--state S] [--role R]
+    hive-tasks ready [--json] [--limit N] [--role R]
+    hive-tasks next [--role R] [--json]      # the single best candidate, or null
+    hive-tasks show <id> [--json]            # card plus resolved role source
+    hive-tasks claim <id> --agent A [--ttl 5m]
+    hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]
+    hive-tasks fail <id> --reason R
+    hive-tasks retry <id> [--stage KEY]
+    hive-tasks block <id> --reason R
+    hive-tasks unblock <id>
+    hive-tasks reopen <id> [--reason R] [--stage KEY]
+
+`--stage ROLE[:ACCEPTANCE]` is repeatable: each flag adds one stage in order, and the
+stage key is derived from the role (duplicates become role-2, role-3...). `--stages
+FILE` takes a JSON array of stage objects and is the way to set explicit keys, onFail and
+per-stage acceptance in one shot. The two flags are mutually exclusive.
 
 Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
-dependency missing, mode freeze).
+dependency missing, mode freeze, invalid stage chain).
 
 claim couples the card with the hive leases, card first:
 
@@ -213,15 +302,51 @@ claim couples the card with the hive leases, card first:
 
 Card-first is deliberate: a lost card race costs nothing, while lease-first would leave
 held leases behind when the card CAS loses. Reverting the card is another CAS we own, so
-no state leaks.
+no state leaks. A staged card reverts its stageState to pending together with the card.
 
-done releases the leases and records the verdict. fail releases the leases and keeps the
-attempt counter. retry accepts failed or blocked and returns the card to pending. block
-accepts any state; unblock accepts blocked. reopen accepts every stored state, returns
-the card to pending and releases a claimed card's leases (section 4). add --review-of
-links a review card to its upstream (section 4.1).
+done releases the leases and records the verdict (or opens the next stage). fail releases
+the leases and keeps the attempt counter. retry accepts failed or blocked and returns the
+card to pending (or resets the chain to a stage). block accepts any state; unblock
+accepts blocked. reopen accepts every stored state, returns the card to pending and
+releases a claimed card's leases (section 4). add --review-of links a review card to its
+upstream (section 4.1).
 
-## 7. Events
+## 7. Role resolution (dispatchers)
+
+A dispatcher needs an adapter, a model and a prompt for the role that works a card.
+Roles are free strings, so resolving one must never fail. `resolveRole(repo, name,
+options)` in src/role.js returns a plain object with a stable shape:
+
+```js
+{
+  name: "coder",          // the resolved role name ("" becomes "worker")
+  source: "repo",         // "repo" | "default" | "synthetic"
+  adapter: "dsh",         // default "dsh"
+  model: null,            // default null
+  prompt: "…",            // role contract text, "" when there is none
+  args: [],               // extra adapter arguments
+  stage: null             // optional stage key, used by synthetic prompts
+}
+```
+
+Resolution is a three-tier fallback:
+
+1. **repo** - `.hive/roles.yaml` (the same file hive-runner reads) has an entry for the
+   name. `adapter`, `model`, `args` and a `prompt` path are taken from it; the prompt
+   file is read to text (a missing file falls back to the default prompt path).
+2. **default** - the name is one of the built-in roles (coder, tester, reviewer,
+   researcher, planner, worker, queen): adapter `dsh`, model `null`, prompt from
+   `.hive/roles/<name>.md` when that file exists, otherwise empty.
+3. **synthetic** - any other name gets a generated generic contract that mentions the
+   name and, when the dispatcher passes one, the stage key. Nothing is refused.
+
+The function never throws: a missing or malformed roles.yaml, an unreadable prompt file,
+a relative path outside the repository or an unknown name all fall through to the next
+tier. It only reads files under the repository top and does not mutate the input.
+`hive-tasks show` prints the resolved source and, with --json, the whole object as
+`roleResolved` (plus `roleSource`).
+
+## 8. Events
 
 Each command appends one line to .hive/events.jsonl:
 
@@ -230,17 +355,25 @@ Each command appends one line to .hive/events.jsonl:
 ```
 
 kinds: task_add, task_claim, task_done, task_fail, task_retry, task_block,
-task_unblock, task_renew, task_plan, reopen, review_failed.
+task_unblock, task_renew, task_plan, reopen, review_failed, stage_done, stage_failed,
+stage_advanced, stage_rewound.
 
 A review card that fails appends two extra events: reopen for the upstream card it sends
 back to pending, and review_failed for the review itself (with reviewOf and reopened).
 
-## 8. Requirements
+Stage events are additional lines next to the task event:
+
+- stage_done: a stage finished (task done or advanced); carries stage.
+- stage_advanced: the card opened the next stage; carries from and stage.
+- stage_failed: the current stage failed; carries stage and state.
+- stage_rewound: an onFail target took the card back; carries from and stage (the target).
+
+## 9. Requirements
 
 - hive-consensus >= 1.2.0 (leases, board, mode, verdict, events).
 - git >= 2.40.
 - No network, no database, no daemon.
 
-## 9. Open questions
+## 10. Open questions
 
 See docs/RFC-0001-task-cards.md section "Open questions".
