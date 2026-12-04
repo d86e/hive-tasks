@@ -16,6 +16,45 @@ All notable changes to this project are documented here. The format follows
   "never starts a process" claim and the generated id length). No behaviour or protocol
   change.
 
+## [1.9.0] - 2026-12-04
+
+### Added
+
+- `edit <id>` with `--title`, `--scope-add`/`--scope-remove`, `--acceptance`,
+  `--priority`, `--after-set`, `--tag +T/-T`, `--role` and `--superseded`/
+  `--no-superseded`. It only works on pending or failed tasks and changes only the
+  fields passed. An empty `--acceptance` is refused; `--acceptance -` clears it on a
+  draft task; `--priority` must be an integer; `--after-set` refuses a dependency cycle.
+  A scope edit keeps the task's announcements in sync (added paths are announced under
+  the task announcer and removed paths a claim of the task wrote are released). An edit
+  never moves the lane, so `stateChangedAt` is untouched.
+- `supersede <id> --reason R [--replaced-by ID]`: retire a task without marking it done
+  or failed. The flag keeps the lane but removes the task from ready, next and claim,
+  and stats counts superseded tasks separately. `edit --superseded`/`--no-superseded`
+  sets and clears the same flag on a pending or failed task.
+- `split <id> --into '<json array>' [--keep] [--reason R] [--json]`: replace a task with
+  at least two cards described by `{title, role?, scope?, acceptance?, after?}`. Missing
+  values are inherited from the parent and every card needs an acceptance command.
+  Without --keep the parent is marked superseded and points at the first card via
+  replacedBy; with --keep it keeps its lane and every card lists it in after. Claimed or
+  done tasks cannot be split. --json returns `{ task, cards }`.
+- Events: `task_edit` (`{ task, fields }` where fields names the changed fields, never
+  their values), `task_split` (`{ task, cards, kept, replacedBy? }`) and
+  `task_supersede` (`{ task, reason, replacedBy? }`).
+
+### Tests
+
+- 62 node:test scenarios: the 52 from 1.8.1 unchanged, plus ten in
+  test/edit-split.test.mjs covering per-field edits and the `{ task, fields }` event,
+  pending/failed-only edits, integer priority, dependency cycles and the superseded
+  toggle, scope announcement sync, the acceptance rules, a JSON-array split that
+  supersedes the parent, `--keep` gating, split refusals, `supersede` with
+  `--replaced-by`, and stats counting a superseded done task separately.
+
+### Published
+
+- Not published to npm in this change.
+
 ## [1.8.1] - 2026-12-04
 
 ### Added

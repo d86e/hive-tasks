@@ -1,6 +1,6 @@
 # hive-tasks protocol
 
-Status: implemented, 1.8.1. Protocol version v1 (task blobs keep `v: 1`).
+Status: implemented, 1.9.0. Protocol version v1 (task blobs keep `v: 1`).
 
 ## 1. Scope
 
@@ -10,6 +10,7 @@ defines:
 - where a task lives (a git ref, same namespace family as hive);
 - the task blob and its state machine;
 - how a task is claimed, finished and failed, with compare-and-swap;
+- how a task is edited, and how one task is split into subtasks;
 - optional stage chains, so one task can move across roles without being released;
 - what "ready" means, and the CLI surface a dispatcher consumes.
 
@@ -98,6 +99,9 @@ Implementation sketch (plumbing, no working tree involved):
 | tags | free labels; "fix" is special (see mode) |
 | acceptance | shell command used by done --verify. For a staged task the current stage's acceptance is used first and this command is the fallback. Required when the task is created, unless the task is a draft |
 | draft | optional boolean, stored as true only on a draft task (section 3.2). Normal tasks omit the key entirely. A draft is a flag, not a state: it adds no state of its own and is never dispatched |
+| superseded | optional boolean, stored as true only on a superseded task (section 3.3). Normal tasks omit the key entirely. A superseded task keeps its lane but is never dispatched again |
+| supersededReason | why the task was retired; stored only together with `superseded` |
+| replacedBy | optional id of the card that replaces this one; stored only together with `superseded` |
 | claimedUntil | expiry of the current claim; a claimed task past it is reclaimable |
 | resultCommit | the commit recorded when the task or its current stage was finished |
 | stages | optional ordered stage chain. Absent or [] means a task without stages |
@@ -170,6 +174,18 @@ and title (`plan[1] ("park the redesign")`). The whole plan is refused before an
 is written. An entry may carry both `acceptance` and `"draft": true`; the flag still
 keeps that task out of dispatch.
 
+### 3.3 Superseded tasks
+
+A superseded task is retired without being marked done or failed. The flag is written by
+`supersede <id> --reason R [--replaced-by ID]` (any lane) or by `edit --superseded` on a
+pending or failed task, and cleared by `edit --no-superseded`. The lane (state, stage,
+stageState) is never changed, so `stateChangedAt` does not move; only `updatedAt` does and
+`replacedBy` records the successor when there is one. A superseded task is excluded from
+ready, next and claim, and `stats` counts it separately (`superseded` in the JSON and its
+own line in the text output) instead of inside byState/byRole. `list`/`show` expose the
+flag and its fields, and `rm` can delete it like any task. A superseded task is not
+a fifth state: pending/claimed/done/failed remain the only stored states.
+
 ## 4. State machine
 
 ```
@@ -219,9 +235,10 @@ task is created, but a later delete can leave that reference dangling on the boa
 - done: owner finished and (optionally) a verdict was recorded.
 - failed: the run failed; retry moves it back to pending with attempt preserved.
 
-Stored states are pending, claimed, done, failed. ready is always computed. draft is
-not a state: it is an independent boolean flag that only removes a task from dispatch
-(section 3.2), so the transition table below is unchanged for draft tasks.
+Stored states are pending, claimed, done, failed. ready is always computed. draft and
+superseded are not states: they are independent boolean flags that only remove a task
+from dispatch (sections 3.2 and 3.3), so the transition table below is unchanged for
+them.
 
 A claimed task carries claimedUntil. Once that time passes the task is **reclaimable**:
 claim may take it over exactly as if it were pending, incrementing attempt. This is how
@@ -295,8 +312,8 @@ Rules:
 
 A task is ready when:
 
-1. the task is not a draft: draft: true keeps it out of every dispatch computation,
-   whatever its state;
+1. the task is not a draft or superseded: either flag keeps it out of every dispatch
+   computation, whatever its state;
 2. state is pending (or a claim expired and is reclaimable);
 3. every id in after exists and is done;
 4. hive mode is free, or the task is tagged "fix" (the fix must be able to run while the
@@ -332,6 +349,11 @@ see the same order; the claim CAS still gives exactly one winner per task.
     hive-tasks show <id> [--json]            # task plus resolved role source
     hive-tasks claim <id> --agent A [--ttl 5m] [--force]
     hive-tasks renew <id> [--ttl 5m]
+    hive-tasks edit <id> [--title T] [--scope-add P]... [--scope-remove P]...
+                   [--acceptance CMD] [--priority N] [--after-set ID,ID]
+                   [--tag +T|-T]... [--role R]
+    hive-tasks split <id> --into '<json array>' [--keep] [--reason R] [--json]
+    hive-tasks supersede <id> --reason R [--replaced-by ID]
     hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]
     hive-tasks fail <id> --reason R
     hive-tasks retry <id> [--stage KEY]
@@ -386,6 +408,34 @@ deletes pending, failed and done tasks, and refuses a claimed task (exit 2) unle
 --force, which releases the claim's announcements first; it prints the deleted task
 (with `deleted: true`) under --json.
 
+`edit <id>` rewrites only the fields that are passed: --title, --scope-add,
+--scope-remove, --acceptance, --priority, --after-set (a comma list that replaces the
+dependencies; an empty value clears it), --tag +T/-T (repeatable), --role and
+`--superseded`/`--no-superseded`. It only works on a pending or failed task (a claimed
+task must be done or failed first, a done task reopened first). An empty --acceptance is
+refused; `--acceptance -` clears the command on a draft task only; --priority must be an
+integer; --after-set refuses a dependency cycle. Edit never moves the lane, so
+stateChangedAt is untouched (only updatedAt moves and, with --superseded, the superseded
+fields). A scope edit syncs the task's announcements: added paths are announced under the
+task announcer (or the editor) and removed paths that a claim of this task wrote are
+released. The task_edit event carries `fields`, an object whose keys are the changed field
+names; values are never stored.
+
+`split <id> --into '<json array>' [--keep] [--reason R] [--json]` replaces one task with
+at least two finer cards. Every entry is an object with title (required), role, scope,
+acceptance and after; missing values are inherited from the parent and every resulting
+card must have an acceptance command. Without --keep the parent is marked superseded with
+the reason (default "split into N") and replacedBy pointing at the first card; with --keep
+the parent keeps its lane and every card lists it in after, so the cards only become ready
+after the parent is done. A claimed or done task cannot be split, and an already
+superseded task cannot be split again. --json returns { task, cards }; the task_split
+event carries the parent id as task and the new card ids as cards.
+
+`supersede <id> --reason R [--replaced-by ID]` marks a task superseded without changing
+its lane (section 3.3). It is refused when the task is already superseded, and
+--replaced-by must name an existing, different task. The task_supersede event carries the
+reason and, when present, replacedBy.
+
 ## 7. Role resolution (dispatchers)
 
 A dispatcher needs an adapter, a model and a prompt for the role that works a task.
@@ -433,11 +483,19 @@ staged done and a failed review add extra lines, see below):
 ```
 
 kinds: task_add, task_claim, task_done, task_fail, task_retry, task_renew, task_plan,
-task_delete, reopen, review_failed, stage_done, stage_failed, stage_advanced,
-stage_rewound.
+task_edit, task_split, task_supersede, task_delete, reopen, review_failed, stage_done,
+stage_failed, stage_advanced, stage_rewound.
 
 `task_delete` records the removed task: it carries both `task` and `id` (the task id),
 `state` (the state the task had when it was deleted) and `actor`.
+
+`task_edit` carries `fields`, an object whose keys are the names of the fields the edit
+changed (the values only mark that a field changed; old and new values are never stored).
+
+`task_split` carries the parent id as `task`, the new card ids as `cards`, `kept` (true
+when --keep preserved the parent) and, when the parent was replaced, `replacedBy`.
+
+`task_supersede` carries `task`, `reason` and, when given, `replacedBy`.
 
 A review task that fails appends review_failed for the review itself (with reviewOf and
 reopened); when it sends an upstream task back to pending, a reopen event is appended

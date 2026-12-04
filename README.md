@@ -75,9 +75,12 @@ token-tests-ba66                  pending  tester     token tests
 | --- | --- |
 | init | create .hive/ and the hive-tasks section in AGENTS.md |
 | add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a task; --acceptance is required unless --draft; --review-of links it to the task it tests; --stage/--stages build a stage chain |
-| list [--state S] [--role R] [--json] | every task, drafts included |
-| show <id> [--json] | one task, its stage chain, the draft flag and the resolved role source |
-| ready [--limit N] [--role R] [--json] | pending, non-draft tasks whose dependencies are done, ordered by priority then age |
+| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
+| split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer cards; the parent is marked superseded unless --keep keeps it and gates the cards on it |
+| supersede <id> --reason R [--replaced-by ID] | retire a task without done/failed; it leaves ready, next and claim |
+| list [--state S] [--role R] [--json] | every task, drafts and superseded ones included |
+| show <id> [--json] | one task, its stage chain, the draft and superseded flags, and the resolved role source |
+| ready [--limit N] [--role R] [--json] | pending, non-draft, non-superseded tasks whose dependencies are done, ordered by priority then age |
 | next [--role R] [--json] | the single best candidate |
 | claim <id> --agent A [--ttl 5m] | task CAS, then announce the scope paths on the hive-consensus board |
 | renew <id> [--ttl 5m] | extend a claim so a long but healthy run is not recovered mid-flight |
@@ -124,7 +127,9 @@ hive-tasks stats
 hive-tasks stats --json
 ~~~
 
-Counts by state and role, plus the oldest pending task.
+Counts by state and role, plus the oldest pending task. Superseded tasks keep their
+lane but are counted separately: `superseded` in the JSON and its own line in the text
+output; they are not part of byState/byRole or the oldest pending task.
 
 ## How a claim works
 
@@ -137,6 +142,47 @@ Counts by state and role, plus the oldest pending task.
 Announcements never refuse a task: two agents may hold two tasks whose scope overlaps,
 which is exactly what the queue must allow. merge-on-commit reconciles the two edits at
 commit time; the task is the authority, the announcement is visibility for the board.
+
+## Editing, splitting and superseding tasks
+
+`edit` changes only the fields you pass, and only on a pending or failed task (a claimed
+task must be done or failed first, a done task reopened first):
+
+~~~bash
+$ hive-tasks edit auth-takes-an-object-dea2 --title "auth takes options" --tag +api --priority 5
+$ hive-tasks edit auth-takes-an-object-dea2 --scope-add src/token.ts --scope-remove src/legacy.ts
+$ hive-tasks edit auth-takes-an-object-dea2 --after-set schema-migration-7c1d
+$ hive-tasks edit idea-1a2b --acceptance -              # only a draft may clear its acceptance
+$ hive-tasks edit old-plan-1a2b --superseded --reason "replaced"   # or --no-superseded
+~~~
+
+An empty `--acceptance` is refused; `--acceptance -` clears it on a draft task.
+`--priority` must be an integer, `--after-set` refuses a dependency cycle, and a scope
+edit keeps the task's announcements in sync: added paths are announced under the task's
+announcer (or the editor) and removed paths that a claim of this task wrote are released.
+The edit event stores `{ task, fields }` where `fields` names the changed fields, never
+their values, and stateChangedAt does not move because the lane did not change.
+
+`split` replaces one task with at least two finer cards given as a JSON array:
+
+~~~bash
+$ hive-tasks split auth-takes-an-object-dea2 --into '[
+    { "title": "auth schema", "scope": ["src/schema.ts"], "acceptance": "npm test -- schema" },
+    { "title": "auth api", "role": "tester" }
+  ]'
+~~~
+
+Each entry takes title (required), role, scope, acceptance and after; missing fields are
+inherited from the parent, and every resulting card must have an acceptance command. The
+parent is marked superseded (its lane is unchanged) and `replacedBy` points at the first
+new card; `--keep` keeps the parent and makes every card list it in `after`, so the cards
+only become ready after the parent is done. `--json` returns `{ task, cards }`; the
+task_split event records the parent and card ids. A claimed or done task cannot be split,
+and splitting an already superseded task is refused.
+
+`supersede <id> --reason R [--replaced-by ID]` retires a task without changing its lane:
+it is excluded from ready, next and claim, and stats counts it separately. A superseded
+task is a flag, not a fifth state: its pending/failed/done/claimed lane is unchanged.
 
 ## When an agent dies
 

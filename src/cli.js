@@ -4,7 +4,7 @@ import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { listRaw, mutate, readTask } from "./store.js";
-import { create, isDraft, isReady, isReclaimable, order, reopenPatch, transition } from "./task.js";
+import { create, isDraft, isReady, isReclaimable, isSuperseded, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
   currentStage,
@@ -20,7 +20,7 @@ import {
   stagesFromFlags,
 } from "./stage.js";
 import { resolveRole } from "./role.js";
-import { addVerdict, claimLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
+import { addVerdict, claimLeases, listLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
 import { append } from "./events.js";
 
 const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -33,6 +33,14 @@ const USAGE = [
   "  hive-tasks add --title T (--acceptance CMD | --draft) [--role R] [--scope P]...",
   "                    [--after ID]... [--review-of ID] [--tag T] [--priority N] [--goal G]",
   "                    [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]",
+  "  hive-tasks edit <id> [--title T] [--scope-add P]... [--scope-remove P]...",
+  "                    [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T|-T]... [--role R]",
+  "                                                   change only the fields you pass",
+  "  hive-tasks split <id> --into '<json array>' [--keep] [--reason R] [--json]",
+  "                                                   replace a task with finer entries; the old",
+  "                                                   task is superseded and points at the first subtask",
+  "  hive-tasks supersede <id> --reason R [--replaced-by ID]",
+  "                                                   retire a task without done/failed; never dispatched",
   "  hive-tasks list [--json] [--state S] [--role R]",
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
@@ -51,8 +59,11 @@ const USAGE = [
   "",
   "CARD RULES",
   "  add requires --acceptance unless --draft is passed; done --verify runs the command.",
+  "  edit refuses an empty --acceptance; pass --acceptance - to clear it on a draft card.",
   "  --draft stores draft: true: the card stays on the board but is never ready, next or",
   "  claimable. Draft is a flag, not a state: pending/claimed/done/failed are unchanged.",
+  "  superseded is a flag too: edit --superseded/--no-superseded on a pending or failed",
+  "  task, or supersede in any state. A superseded task is never ready or claimable.",
   "",
   "ENVIRONMENT",
   "  HIVE_AGENT=name   identity used for claims",
@@ -70,13 +81,21 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], after: [], tags: [], stageArgs: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, draft: false };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
     else if (arg === "--force") out.force = true;
     else if (arg === "--scope") out.scopes.push(value(argv, i++, arg));
+    else if (arg === "--scope-add") out.scopeAdd.push(value(argv, i++, arg));
+    else if (arg === "--scope-remove") out.scopeRemove.push(value(argv, i++, arg));
     else if (arg === "--after") out.after.push(value(argv, i++, arg));
+    else if (arg === "--after-set") out.afterSet = value(argv, i++, arg);
+    else if (arg === "--into") out.into.push(value(argv, i++, arg));
+    else if (arg === "--keep") out.keep = true;
+    else if (arg === "--replaced-by") out.replacedBy = value(argv, i++, arg);
+    else if (arg === "--superseded") out.supersedeFlag = true;
+    else if (arg === "--no-superseded") out.supersedeFlag = false;
     else if (arg === "--review-of") out.reviewOf = value(argv, i++, arg);
     else if (arg === "--tag") out.tags.push(value(argv, i++, arg));
     else if (arg === "--acceptance") out.acceptance = value(argv, i++, arg);
@@ -126,12 +145,205 @@ function draftClaimMessage(id) {
   return "task " + id + " is a draft and cannot be claimed (rm it and re-add with --acceptance)";
 }
 
+/** A superseded task keeps its lane but is never dispatched again. */
+function supersededClaimMessage(task) {
+  const replaced = task.replacedBy ? " (replaced by " + task.replacedBy + ")" : "";
+  return "task " + task.id + " is superseded" + replaced + " and cannot be claimed";
+}
+
 function board(repo) {
   return listRaw(repo).map((entry) => entry.value);
 }
 
 function byId(tasks) {
   return new Map(tasks.map((task) => [task.id, task]));
+}
+
+/** Parse --after-set: a comma list of dependency ids; an empty value clears it. */
+function parseAfterSet(text) {
+  const ids = [];
+  for (const part of String(text).split(",")) {
+    const id = part.trim();
+    if (id !== "" && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/** True when following `afterIds` from the edited task can reach the task itself. */
+function dependencyCycle(map, taskId, afterIds) {
+  const seen = new Set();
+  const stack = [...afterIds];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === taskId) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const task = map.get(id);
+    if (!task) continue;
+    stack.push(...(task.after || []));
+  }
+  return false;
+}
+
+/**
+ * Compute the patch and the changed field names for `edit`. Only fields the
+ * caller passed can change; every validation throws and the caller turns the
+ * message into exit 2 inside the CAS. Values are never stored in the event.
+ */
+function planEdit(task, options, map) {
+  const patch = {};
+  const fields = [];
+
+  if (options.title !== null) {
+    const title = String(options.title).trim();
+    if (title === "") throw new Error("edit: --title must not be empty");
+    if (title !== task.title) { patch.title = title; fields.push("title"); }
+  }
+  if (options.role !== null) {
+    const role = String(options.role).trim();
+    if (role === "") throw new Error("edit: --role must not be empty");
+    if (role !== task.role) { patch.role = role; fields.push("role"); }
+  }
+  if (options.priority !== null) {
+    if (!Number.isInteger(options.priority)) throw new Error("edit: --priority must be an integer");
+    if (options.priority !== task.priority) { patch.priority = options.priority; fields.push("priority"); }
+  }
+  if (options.acceptance !== null) {
+    const text = String(options.acceptance).trim();
+    if (text === "") throw new Error("edit: --acceptance must not be empty (use --acceptance - to clear it)");
+    if (text === "-") {
+      if (!isDraft(task)) throw new Error("edit: only a draft card can clear its acceptance (--acceptance -)");
+      if (task.acceptance !== "") { patch.acceptance = ""; fields.push("acceptance"); }
+    } else if (text !== task.acceptance) {
+      patch.acceptance = text;
+      fields.push("acceptance");
+    }
+  }
+  if (options.scopeAdd.length > 0 || options.scopeRemove.length > 0) {
+    const add = [];
+    for (const raw of options.scopeAdd) {
+      const path = String(raw).trim();
+      if (path === "") throw new Error("edit: --scope-add needs a non-empty path");
+      if (!add.includes(path)) add.push(path);
+    }
+    const remove = [];
+    for (const raw of options.scopeRemove) {
+      const path = String(raw).trim();
+      if (path === "") throw new Error("edit: --scope-remove needs a non-empty path");
+      if (!remove.includes(path)) remove.push(path);
+    }
+    for (const path of add) {
+      if (remove.includes(path)) throw new Error("edit: scope path " + path + " is both added and removed");
+    }
+    const missing = remove.filter((path) => !task.scope.includes(path));
+    if (missing.length > 0) throw new Error("edit: --scope-remove: not in scope: " + missing.join(", "));
+    const scope = task.scope.filter((path) => !remove.includes(path));
+    for (const path of add) if (!scope.includes(path)) scope.push(path);
+    const same = scope.length === task.scope.length && scope.every((path, index) => path === task.scope[index]);
+    if (!same) { patch.scope = scope; fields.push("scope"); }
+  }
+  if (options.afterSet !== null) {
+    const ids = parseAfterSet(options.afterSet);
+    for (const dep of ids) {
+      if (dep === task.id) throw new Error("edit: a card cannot depend on itself");
+      if (!map.has(dep)) throw new Error("edit: --after-set: no such task: " + dep);
+    }
+    if (task.reviewOf && !ids.includes(task.reviewOf)) {
+      throw new Error("edit: --after-set must keep the review-of card " + task.reviewOf);
+    }
+    const same = ids.length === task.after.length
+      && [...ids].sort().join("\u0000") === [...task.after].sort().join("\u0000");
+    if (!same) {
+      if (dependencyCycle(map, task.id, ids)) {
+        throw new Error("edit: --after-set would create a dependency cycle through " + task.id);
+      }
+      patch.after = ids;
+      fields.push("after");
+    }
+  }
+  if (options.tags.length > 0) {
+    const add = [];
+    const remove = [];
+    for (const raw of options.tags) {
+      const text = String(raw).trim();
+      if (text.length < 2 || (text[0] !== "+" && text[0] !== "-")) {
+        throw new Error("edit: --tag must look like +name or -name");
+      }
+      const name = text.slice(1).trim();
+      if (name === "") throw new Error("edit: --tag must look like +name or -name");
+      if (text[0] === "+") { if (!add.includes(name)) add.push(name); }
+      else if (!remove.includes(name)) remove.push(name);
+    }
+    for (const name of add) {
+      if (remove.includes(name)) throw new Error("edit: tag " + name + " is both added and removed");
+    }
+    const tags = task.tags.filter((tag) => !remove.includes(tag));
+    for (const name of add) if (!tags.includes(name)) tags.push(name);
+    const same = tags.length === task.tags.length
+      && [...tags].sort().join("\u0000") === [...task.tags].sort().join("\u0000");
+    if (!same) { patch.tags = tags; fields.push("tags"); }
+  }
+  const clear = [];
+  if (options.supersedeFlag !== null) {
+    if (options.supersedeFlag === true) {
+      if (task.superseded !== true) {
+        patch.superseded = true;
+        patch.supersededReason = options.reason !== null ? String(options.reason).trim() : "superseded by edit";
+        fields.push("superseded");
+      }
+    } else if (task.superseded === true) {
+      clear.push("superseded", "supersededReason", "replacedBy");
+      fields.push("superseded");
+    }
+  }
+  return { patch, fields, clear };
+}
+
+/** A JSON array of strings, per split entry field. */
+function splitStringList(value, where) {
+  if (!Array.isArray(value)) throw new Error(where + " must be a JSON array of strings");
+  const list = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim() === "") throw new Error(where + " must contain non-empty strings");
+    if (!list.includes(entry.trim())) list.push(entry.trim());
+  }
+  return list;
+}
+
+/** One --into entry: { title, role?, scope?, acceptance?, after? }. */
+function splitItem(entry, index) {
+  const where = "split: --into[" + index + "]";
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(where + " must be an object");
+  const title = typeof entry.title === "string" ? entry.title.trim() : "";
+  if (title === "") throw new Error(where + " needs a non-empty title");
+  const item = { title };
+  if (entry.role !== undefined) {
+    if (typeof entry.role !== "string" || entry.role.trim() === "") throw new Error(where + ".role must be a non-empty string");
+    item.role = entry.role.trim();
+  }
+  if (entry.scope !== undefined) item.scope = splitStringList(entry.scope, where + ".scope");
+  if (entry.acceptance !== undefined) {
+    if (typeof entry.acceptance !== "string" || entry.acceptance.trim() === "") throw new Error(where + ".acceptance must be a non-empty string");
+    item.acceptance = entry.acceptance.trim();
+  }
+  if (entry.after !== undefined) item.after = splitStringList(entry.after, where + ".after");
+  return item;
+}
+
+/** --into takes one JSON array with at least two entries. */
+function splitItems(values) {
+  const raw = values.map((value) => String(value).trim()).filter((value) => value !== "");
+  const text = raw.length === 1 ? raw[0] : raw.join(" ");
+  if (text === "") throw new Error("split needs --into '<json array>'");
+  if (!text.startsWith("[")) throw new Error("split: --into must be a JSON array");
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("split: --into is not valid JSON");
+  }
+  if (!Array.isArray(parsed) || parsed.length < 2) throw new Error("split: --into JSON array needs at least two entries");
+  return parsed.map((entry, index) => splitItem(entry, index));
 }
 
 /** The target key of a retry/reopen --stage flag (the last one wins). */
@@ -174,6 +386,12 @@ function printTask(task, json, extra = {}, extraLines = []) {
     }
   }
   if (task.draft) process.stdout.write(indent + "draft: true (never ready, not claimable)\n");
+  if (task.superseded) {
+    const parts = ["superseded: true"];
+    if (task.supersededReason) parts.push("reason: " + task.supersededReason);
+    if (task.replacedBy) parts.push("replaced by: " + task.replacedBy);
+    process.stdout.write(indent + parts.join("   ") + "\n");
+  }
   if (task.scope.length) process.stdout.write(indent + "scope: " + task.scope.join(", ") + "\n");
   if (task.after.length) process.stdout.write(indent + "after: " + task.after.join(", ") + "\n");
   if (task.reviewOf) process.stdout.write(indent + "review-of: " + task.reviewOf + "\n");
@@ -378,6 +596,178 @@ function run(argv) {
     return process.stdout.write(id + "  deleted  [" + deleted.state + "]  " + deleted.title + "\n");
   }
 
+  if (command === "edit") {
+    const id = options.args[0];
+    if (!id) fail("edit needs a task id", 2);
+    const actor = options.agent || process.env.HIVE_AGENT || "unknown";
+    if (!readTask(repo, id)) fail("no such task: " + id, 2);
+    const hasEdit = options.title !== null
+      || options.role !== null
+      || options.priority !== null
+      || options.acceptance !== null
+      || options.scopeAdd.length > 0
+      || options.scopeRemove.length > 0
+      || options.afterSet !== null
+      || options.tags.length > 0
+      || options.supersedeFlag !== null;
+    if (!hasEdit) {
+      fail("edit needs at least one field: --title, --scope-add, --scope-remove, --acceptance, --priority, --after-set, --tag, --role, --superseded", 2);
+    }
+
+    // Metadata only: the lane (state/stage/stageState) never changes here, so
+    // stateChangedAt is left alone and only updatedAt moves.
+    let previous = null;
+    let updated = null;
+    let fields = [];
+    try {
+      const result = mutate(repo, (tasks) => {
+        const map = byId(tasks);
+        const task = map.get(id);
+        if (!task) throw new Error("no such task: " + id);
+        if (task.state !== "pending" && task.state !== "failed") {
+          const hint = task.state === "claimed" ? "; done or fail it first" : task.state === "done" ? "; reopen it first" : "";
+          throw new Error("edit: task " + id + " is " + task.state + hint + " (edit only works on pending or failed tasks)");
+        }
+        const plan = planEdit(task, options, map);
+        if (plan.fields.length === 0) { updated = task; fields = []; return null; }
+        previous = task;
+        fields = plan.fields;
+        updated = { ...task, ...plan.patch, updatedAt: now() };
+        for (const key of plan.clear) delete updated[key];
+        return tasks.map((entry) => (entry.id === id ? updated : entry));
+      });
+      if (!result.ok) fail("could not edit " + id + " (too much contention)");
+    } catch (error) {
+      fail(error.message, 2);
+    }
+
+    // Keep the announcement board in sync with the task scope: added paths are
+    // announced under the task announcer (or the editor) and removed paths a
+    // claim of this task wrote are released.
+    if (fields.includes("scope")) {
+      const added = updated.scope.filter((path) => !previous.scope.includes(path));
+      const removed = previous.scope.filter((path) => !updated.scope.includes(path));
+      const announced = listLeases(repo).filter((entry) => (entry.value.task || "") === id);
+      const ttlMs = parseTtl(options.ttl);
+      const announcer = announced.length > 0 ? announced[0].value.agent : actor;
+      if (added.length > 0) claimLeases(repo, { paths: added, agent: announcer, ttlMs, taskId: id });
+      if (removed.length > 0) {
+        for (const agent of new Set(announced.map((entry) => entry.value.agent))) {
+          releaseLeases(repo, { paths: removed, agent });
+        }
+      }
+    }
+    if (fields.length > 0) {
+      const changed = {};
+      for (const name of fields) changed[name] = true;
+      append(repo, { actor, kind: "task_edit", task: id, fields: changed });
+    }
+    return printTask(updated, options.json);
+  }
+
+  if (command === "split") {
+    const id = options.args[0];
+    if (!id) fail("split needs a task id", 2);
+    const actor = options.agent || process.env.HIVE_AGENT || "unknown";
+    if (!readTask(repo, id)) fail("no such task: " + id, 2);
+    if (options.into.length === 0) fail("split needs --into '<json array>'", 2);
+
+    let parent = null;
+    let cards = [];
+    try {
+      const result = mutate(repo, (tasks) => {
+        const map = byId(tasks);
+        const task = map.get(id);
+        if (!task) throw new Error("no such task: " + id);
+        if (task.state !== "pending" && task.state !== "failed") {
+          const hint = task.state === "claimed" ? "; done or fail it first" : task.state === "done" ? "; reopen it first" : "";
+          throw new Error("split: task " + id + " is " + task.state + hint + " (split only works on pending or failed tasks)");
+        }
+        if (isSuperseded(task)) throw new Error("split: task " + id + " is already superseded");
+        const items = splitItems(options.into);
+        const parentDeps = Array.isArray(task.after) ? task.after.filter((dep) => dep !== id) : [];
+        cards = items.map((item, index) => {
+          const acceptance = item.acceptance !== undefined ? item.acceptance : task.acceptance;
+          if (!String(acceptance || "").trim()) {
+            throw new Error("split: --into[" + index + "] needs an acceptance command (the parent has none to inherit)");
+          }
+          const after = item.after !== undefined ? [...item.after] : [...parentDeps];
+          for (const dep of after) {
+            if (dep === id) throw new Error("split: --into[" + index + "].after cannot depend on the task being split");
+            if (!map.has(dep)) throw new Error("split: --into[" + index + "].after: no such task: " + dep);
+          }
+          const childAfter = options.keep && !after.includes(id) ? [...after, id] : after;
+          return create({
+            title: item.title,
+            role: item.role !== undefined ? item.role : task.role,
+            scope: item.scope !== undefined ? [...item.scope] : [...(task.scope || [])],
+            after: childAfter,
+            priority: task.priority,
+            tags: [...(task.tags || [])],
+            acceptance,
+            createdBy: actor,
+          });
+        });
+        if (options.keep) {
+          parent = task;
+          return [...tasks, ...cards];
+        }
+        const reason = options.reason !== null ? String(options.reason).trim() : "split into " + cards.length;
+        parent = { ...task, superseded: true, supersededReason: reason, replacedBy: cards[0].id, updatedAt: now() };
+        return [...tasks.map((entry) => (entry.id === id ? parent : entry)), ...cards];
+      });
+      if (!result.ok) fail("could not split " + id + " (too much contention)");
+    } catch (error) {
+      fail(error.message, 2);
+    }
+
+    const event = { actor, kind: "task_split", task: id, cards: cards.map((card) => card.id), kept: Boolean(options.keep) };
+    if (!options.keep) event.replacedBy = cards[0].id;
+    append(repo, event);
+    if (options.json) {
+      const payload = { task: viewTask(parent), cards: cards.map((card) => viewTask(card)) };
+      return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+    }
+    printTask(parent, false);
+    for (const card of cards) process.stdout.write("  " + card.id + "  " + card.title + "\n");
+    return;
+  }
+
+  if (command === "supersede") {
+    const id = options.args[0];
+    if (!id) fail("supersede needs a task id", 2);
+    const reason = options.reason === null ? "" : String(options.reason).trim();
+    if (reason === "") fail("supersede needs --reason R", 2);
+    const actor = options.agent || process.env.HIVE_AGENT || "unknown";
+    if (!readTask(repo, id)) fail("no such task: " + id, 2);
+    let updated = null;
+    try {
+      const result = mutate(repo, (tasks) => {
+        const map = byId(tasks);
+        const task = map.get(id);
+        if (!task) throw new Error("no such task: " + id);
+        if (isSuperseded(task)) throw new Error("task " + id + " is already superseded");
+        const patch = { superseded: true, supersededReason: reason, updatedAt: now() };
+        if (options.replacedBy !== null) {
+          const replacement = String(options.replacedBy).trim();
+          if (replacement === "") throw new Error("supersede: --replaced-by must not be empty");
+          if (replacement === id) throw new Error("supersede: a task cannot replace itself");
+          if (!map.has(replacement)) throw new Error("supersede: --replaced-by: no such task: " + replacement);
+          patch.replacedBy = replacement;
+        }
+        updated = { ...task, ...patch };
+        return tasks.map((entry) => (entry.id === id ? updated : entry));
+      });
+      if (!result.ok) fail("could not supersede " + id + " (too much contention)");
+    } catch (error) {
+      fail(error.message, 2);
+    }
+    const event = { actor, kind: "task_supersede", task: id, reason };
+    if (updated.replacedBy) event.replacedBy = updated.replacedBy;
+    append(repo, event);
+    return printTask(updated, options.json);
+  }
+
   if (command === "add") {
     if (!options.title) fail("--title is required", 2);
     // Mechanical enforcement of the acceptance rule: a card that can be dispatched
@@ -436,7 +826,10 @@ function run(argv) {
       return process.stdout.write(JSON.stringify(rows, null, 2) + "\n");
     }
     if (limited.length === 0) return process.stdout.write(command === "ready" ? "Nothing ready.\n" : "No tasks.\n");
-    for (const task of limited) process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + (task.draft ? "  [draft]" : "") + "\n");
+    for (const task of limited) {
+      const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
+      process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
+    }
     return;
   }
 
@@ -471,6 +864,7 @@ function run(argv) {
     const preview = readTask(repo, id);
     if (!preview) fail("no such task: " + id, 2);
     if (isDraft(preview)) fail(draftClaimMessage(id), 2);
+    if (isSuperseded(preview)) fail(supersededClaimMessage(preview), 2);
     if (readMode(repo) === "freeze" && !options.force && !(preview.tags || []).includes("fix")) {
       fail("mode is freeze: only fix-tagged cards may be claimed (use --force to override)", 2);
     }
@@ -488,6 +882,7 @@ function run(argv) {
         const task = map.get(id);
         if (!task) throw new Error("no such task: " + id);
         if (isDraft(task)) throw new Error(draftClaimMessage(id));
+        if (isSuperseded(task)) throw new Error(supersededClaimMessage(task));
         const canReclaim = isReclaimable(task);
         if (task.state !== "pending" && !canReclaim) throw new Error("task " + id + " is " + task.state + stageOf(task));
         if (isStaged(task) && task.stageState !== "pending" && !(task.stageState === "claimed" && canReclaim)) {
@@ -659,16 +1054,21 @@ function run(argv) {
     const items = board(repo);
     const byState = {};
     const byRole = {};
+    let superseded = 0;
     let oldest = null;
     for (const task of items) {
+      // Superseded tasks keep their lane but are counted separately, never as a
+      // state or role of the live board.
+      if (isSuperseded(task)) { superseded += 1; continue; }
       byState[task.state] = (byState[task.state] || 0) + 1;
       byRole[task.role] = (byRole[task.role] || 0) + 1;
       if (task.state === "pending" && (!oldest || task.createdAt < oldest.createdAt)) oldest = task;
     }
-    const summary = { total: items.length, byState, byRole, oldestPending: oldest ? { id: oldest.id, createdAt: oldest.createdAt } : null };
+    const summary = { total: items.length, byState, byRole, superseded, oldestPending: oldest ? { id: oldest.id, createdAt: oldest.createdAt } : null };
     if (options.json) return process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
     process.stdout.write("cards: " + summary.total + "\n");
     for (const [state, count] of Object.entries(byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
+    if (superseded > 0) process.stdout.write("  " + "superseded".padEnd(8) + superseded + "\n");
     if (oldest) process.stdout.write("oldest pending: " + oldest.id + " (" + oldest.createdAt + ")\n");
     return;
   }

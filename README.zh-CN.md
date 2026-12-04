@@ -74,9 +74,12 @@ token-tests-ba66                  pending  tester     token tests
 | --- | --- |
 | init | 创建 .hive/，并在 AGENTS.md 里加 hive-tasks 小节 |
 | add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 创建任务；非草稿任务必须带 --acceptance，--draft 创建草稿任务；--review-of 挂到它要评审的任务上；--stage/--stages 建阶段链 |
-| list [--state S] [--role R] [--json] | 所有任务，含草稿 |
-| show <id> [--json] | 单个任务、它的阶段链、draft 标记，以及解析到的角色来源 |
-| ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿任务，按优先级、再按时间排序 |
+| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
+| split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的卡替换一张任务；父任务默认标 superseded 并指向第一张新卡，--keep 保留父任务并让新卡以它为前置 |
+| supersede <id> --reason R [--replaced-by ID] | 退休一张任务（不是 done/failed），不再进入 ready、next 和 claim |
+| list [--state S] [--role R] [--json] | 所有任务，含草稿和 superseded |
+| show <id> [--json] | 单个任务、它的阶段链、draft/superseded 标记，以及解析到的角色来源 |
+| ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿、非 superseded 任务，按优先级、再按时间排序 |
 | next [--role R] [--json] | 只给最优的那一个 |
 | claim <id> --agent A [--ttl 5m] | 先 CAS 任务，再把 scope 路径公告到 hive-consensus 公告看板 |
 | renew <id> [--ttl 5m] | 续期认领，长任务不会被中途回收 |
@@ -86,7 +89,7 @@ token-tests-ba66                  pending  tester     token tests
 | retry <id> [--stage KEY] | failed 回到 pending（或把链复位到 KEY） |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的公告；带阶段的任务复位到 KEY（默认第一阶段） |
 | rm <id> [--force] [--json] | 删除 pending/failed/done 的任务；claimed 的任务默认拒绝（退出码 2），加 --force 会先释放公告再删 |
-| stats [--json] | 按状态和角色计数，外加最老的 pending 任务 |
+| stats [--json] | 按状态和角色计数，外加最老的 pending 任务；superseded 单独计数 |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、任务不存在、依赖缺失、
 模式 freeze、阶段链非法、缺 --acceptance、认领草稿任务）。
@@ -119,7 +122,8 @@ hive-tasks stats
 hive-tasks stats --json
 ~~~
 
-按状态和角色计数，外加最老的 pending 任务。
+按状态和角色计数，外加最老的 pending 任务。superseded 任务保留原 lane，但单独计数：
+JSON 里是 `superseded`，文本输出单独一行；它们不计入 byState/byRole，也不参与最老 pending。
 
 ## claim 怎么走
 
@@ -131,6 +135,42 @@ hive-tasks stats --json
 
 公告永远不拒绝任务：两个智能体可以同时持有 scope 重叠的两个任务，队列本来就该允许这种
 情况。真正撞车的改动由 merge-on-commit 在提交时合并；**任务是权威，公告是看板上的可见性**。
+
+## 编辑、拆分与退休任务
+
+`edit` 只改传入的字段，且只对 pending/failed 任务生效（claimed 先 done/fail，done 先 reopen）：
+
+~~~bash
+$ hive-tasks edit auth-takes-an-object-dea2 --title "auth 改成 options" --tag +api --priority 5
+$ hive-tasks edit auth-takes-an-object-dea2 --scope-add src/token.ts --scope-remove src/legacy.ts
+$ hive-tasks edit auth-takes-an-object-dea2 --after-set schema-migration-7c1d
+$ hive-tasks edit idea-1a2b --acceptance -              # 只有草稿能清空验收
+$ hive-tasks edit old-plan-1a2b --superseded --reason "replaced"   # 或 --no-superseded
+~~~
+
+空 `--acceptance` 会被拒绝；`--acceptance -` 仅对草稿任务清空验收。`--priority` 必须是
+整数，`--after-set` 会拒绝依赖环；scope 改动会同步任务自己的公告：新增路径以任务的公告者
+（没有就用编辑者）身份公告，被移除且由这张任务认领写下的公告会被释放。edit 事件形如
+`{ task, fields }`，`fields` 只列变化的字段名，不存字段值；lane 没变，所以 stateChangedAt
+不动。
+
+`split` 用 JSON 数组给出的至少两张更细的卡替换一张任务：
+
+~~~bash
+$ hive-tasks split auth-takes-an-object-dea2 --into '[
+    { "title": "auth schema", "scope": ["src/schema.ts"], "acceptance": "npm test -- schema" },
+    { "title": "auth api", "role": "tester" }
+  ]'
+~~~
+
+每项可带 title（必填）、role、scope、acceptance、after；缺省字段从父任务继承，且每张新卡
+都必须有验收命令。父任务被标 superseded（lane 不变）并让 `replacedBy` 指向第一张新卡；
+加 `--keep` 时保留父任务，每张新卡的 `after` 都引用它，所以父任务 done 后新卡才 ready。
+`--json` 返回 `{ task, cards }`，task_split 事件记录父子 id。claimed 或 done 的任务不能
+拆分，已 superseded 的任务也不能再拆。
+
+`supersede <id> --reason R [--replaced-by ID]` 在不改 lane 的前提下退休一张任务：它不再
+进入 ready、next、claim，stats 单独计数。superseded 是标记而不是第五种状态。
 
 ## 智能体中途死掉怎么办
 

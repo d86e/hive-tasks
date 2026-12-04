@@ -128,6 +128,18 @@ export function claimLeases(repo, { paths, agent, ttlMs, taskId }) {
   return { granted: true, keys, overlaps };
 }
 
+/** Every announcement currently on the board: [{ key, value }]. */
+export function listLeases(repo) {
+  const raw = git(["for-each-ref", "refs/hive/v1/lease", "--format=%(refname)"], { cwd: repo.top }).stdout.trim();
+  if (!raw) return [];
+  const prefix = NS + "/lease/";
+  return raw
+    .split("\n")
+    .filter((ref) => ref.endsWith("/" + KEY_LEAF))
+    .map((ref) => ({ key: ref.slice(prefix.length, -(KEY_LEAF.length + 1)), value: readBlob(repo, ref) }))
+    .filter((entry) => entry.value);
+}
+
 export function releaseLeases(repo, { paths, agent }) {
   const released = [];
   for (const key of paths.map(toKey)) {

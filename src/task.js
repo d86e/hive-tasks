@@ -64,6 +64,11 @@ export function isDraft(task) {
   return Boolean(task && task.draft === true);
 }
 
+/** superseded is a flag, not a state: the task keeps its lane but is never dispatched. */
+export function isSuperseded(task) {
+  return Boolean(task && task.superseded === true);
+}
+
 /** A claimed card whose claim expired can be taken over by the next agent. */
 export function isReclaimable(task, now = Date.now()) {
   if (task.state !== "claimed") return false;
@@ -82,8 +87,8 @@ function depsDone(task, byId) {
  * (pending, or claimed and expired so it can be recovered).
  */
 export function isReady(task, byId, { modeFree = true, now = Date.now() } = {}) {
-  // A draft never enters a dispatch computation, whatever its state.
-  if (isDraft(task)) return false;
+  // Draft and superseded never enter a dispatch computation, whatever their state.
+  if (isDraft(task) || isSuperseded(task)) return false;
   const claimable = task.state === "pending" || isReclaimable(task, now);
   if (!claimable) return false;
   if (!depsDone(task, byId)) return false;
