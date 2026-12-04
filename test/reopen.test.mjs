@@ -131,7 +131,7 @@ test("add --review-of links the review card and gates it on the upstream", () =>
   const explicit = add(dir, ["--title", "review twice", "--review-of", upstream, "--after", upstream]);
   assert.deepEqual(byId(dir, explicit).after, [upstream]);
 
-  const unknown = tasks(dir, ["add", "--title", "review nothing", "--review-of", "missing-card"]);
+  const unknown = tasks(dir, ["add", "--title", "review nothing", "--acceptance", "true", "--review-of", "missing-card"]);
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /no such task/);
   assert.equal(list(dir).length, 3);

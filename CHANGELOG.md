@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-04
+
+### Added
+
+- Draft cards: `add --draft` creates a card without an acceptance command and stores
+  `draft: true` on the blob (normal cards omit the key entirely). draft is a flag, not a
+  state: the card keeps pending/claimed/done/failed, but ready, next and every
+  dispatch-ready computation exclude it, and claim refuses it with exit 2 and a clear
+  message. list/show expose the flag in JSON and text.
+- `plan --file plan.json` accepts `"draft": true` per entry. Every entry without an
+  acceptance command and without `"draft": true` is rejected before anything is
+  written; the refusal names the offending entry as `plan[N] ("title")`.
+
+### Changed
+
+- `add` now mechanically requires `--acceptance` unless `--draft` is passed:
+  `add: --acceptance is required (or pass --draft for a draft card)`, exit 2. The rule
+  also applies to staged cards; per-stage acceptance still overrides the card command
+  for done --verify.
+- USAGE, README.md, README.zh-CN.md and SPEC.md document the required acceptance, the
+  draft field and the dispatch rule; the CI smoke test creates its card with --acceptance.
+
+### Tests
+
+- 48 node:test scenarios. The 43 scenarios from 1.7.0 were updated to create cards with
+  --acceptance where they only exercised another behaviour; five new scenarios in
+  test/draft.test.mjs cover the add refusal and both escapes, the stored flag (and its
+  absence on normal cards), ready/next exclusion and claim refusal for plain and staged
+  drafts, plan rejection naming the entry, and draft entries in a plan.
+
+### Published
+
+- Not published to npm in this change.
+
 ## [1.7.0] - 2026-12-04
 
 ### Changed

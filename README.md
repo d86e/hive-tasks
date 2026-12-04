@@ -32,13 +32,16 @@ A card fixes that: it has an id, a state, an owner, an attempt count and a verdi
 
 ```bash
 npx hive-tasks init
-npx hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts
+npx hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts --acceptance "npm test -- auth"
 ```
+
+`--acceptance` is required for every card that is not a draft: a card has to say how it
+will be judged.
 
 ## 60-second demo
 
 ```bash
-$ hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts
+$ hive-tasks add --title "auth takes an object" --role coder --scope src/auth.ts --acceptance "npm test -- auth"
 auth-takes-an-object-dea2  [pending]  auth takes an object
 
 $ hive-tasks ready
@@ -51,7 +54,7 @@ auth-takes-an-object-dea2  [claimed]  auth takes an object
 $ hive-tasks claim auth-takes-an-object-dea2 --agent agent-B
 hive-tasks: task auth-takes-an-object-dea2 is claimed      # exit 2
 
-$ hive-tasks add --title "token tests" --role tester --after auth-takes-an-object-dea2
+$ hive-tasks add --title "token tests" --role tester --after auth-takes-an-object-dea2 --acceptance "npm test -- token"
 $ hive-tasks ready
 Nothing ready.
 
@@ -64,21 +67,21 @@ token-tests-ba66                  pending  tester     token tests
 
 | Command | Effect |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a card; --review-of links it to the card it tests; --stage/--stages build a stage chain |
-| list [--state S] [--role R] [--json] | every card |
-| show <id> [--json] | one card, its stage chain, and the resolved role source |
-| ready [--limit N] [--role R] [--json] | pending cards whose dependencies are done, ordered by priority then age |
+| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a card; --acceptance is required unless --draft; --review-of links it to the card it tests; --stage/--stages build a stage chain |
+| list [--state S] [--role R] [--json] | every card, drafts included |
+| show <id> [--json] | one card, its stage chain, the draft flag and the resolved role source |
+| ready [--limit N] [--role R] [--json] | pending, non-draft cards whose dependencies are done, ordered by priority then age |
 | next [--role R] | the single best candidate |
 | claim <id> --agent A [--ttl 5m] | card CAS, then announce the scope paths on the hive-consensus board |
 | renew <id> [--ttl 5m] | extend a claim so a long run is not stolen |
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release the claim's announcements, record resultCommit; on a staged card it opens the next stage; --verify runs the current stage acceptance first |
-| plan --file plan.json | create a whole dependency tree in one transaction |
+| plan --file plan.json | create a whole dependency tree in one transaction; every entry needs --acceptance unless it sets "draft": true |
 | fail <id> --reason R | failure is data: attempt stays; a stage with a done onFail target rewinds instead |
 | retry <id> [--stage KEY] | failed back to pending (or reset a chain to KEY) |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's announcements; a staged card resets to KEY (default the first stage) |
 | rm <id> [--force] [--json] | delete a pending/failed/done card; a claimed card is refused (exit 2) unless --force, which releases its announcements first |
 
-Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze).
+Exit codes: 0 done, 1 internal error, 2 refused (already claimed, wrong state, dependency missing, mode freeze, missing --acceptance, draft claim).
 
 ## Resource keys
 
@@ -86,8 +89,8 @@ scope entries are usually paths, but the lease layer does not care: any stable s
 works. Use a prefix for shared things that are not files:
 
 ~~~bash
-hive-tasks add --title "run the dev server" --scope src/web --scope resource:port:3000
-hive-tasks add --title "migrate"            --scope resource:db:dev
+hive-tasks add --title "run the dev server" --acceptance "curl -sf localhost:3000/health" --scope src/web --scope resource:port:3000
+hive-tasks add --title "migrate"            --acceptance "npm run migrate:verify" --scope resource:db:dev
 ~~~
 
 Two cards that name the same resource can be claimed at the same time: the claim
@@ -143,15 +146,17 @@ hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it f
 $ hive-tasks rm working-card-9f8e --force     # releases the claim's announcements, then deletes
 ~~~
 
-pending, failed and done cards are deletable. A claimed card is protected on
-purpose: delete it with --force, which releases exactly that claim's announcements first, so
-no lease is stranded. An unknown id is exit 2, and a second delete reports "no such task"
-instead of pretending to succeed.
+pending, failed and done cards are deletable, and so is a draft card (draft is a flag,
+not a state). A claimed card is protected on purpose: delete it with --force, which
+releases exactly that claim's announcements first, so no lease is stranded. An unknown
+id is exit 2, and a second delete reports "no such task" instead of pretending to
+succeed.
 
 ## Acceptance and freeze
 
-A card may carry an acceptance command. It is **not** executed by default, because a card
-is repository content and executing it would mean running code someone else pushed:
+Every new card must carry an acceptance command, or be created as a draft. The command is
+**not** executed by default, because a card is repository content and executing it would
+mean running code someone else pushed:
 
 ~~~bash
 $ hive-tasks add --title "auth takes an object" --acceptance "npm test -- auth"
@@ -159,15 +164,50 @@ $ hive-tasks done auth-takes-an-object-dea2 --verify      # runs it, records res
 $ hive-tasks done auth-takes-an-object-dea2               # records resultCommit only
 ~~~
 
+The rule is mechanical: add without either flag exits 2 and writes no card.
+
+~~~bash
+$ hive-tasks add --title "auth takes an object"
+hive-tasks: add: --acceptance is required (or pass --draft for a draft card)   # exit 2
+~~~
+
 When hive mode is freeze, ready returns only cards tagged fix, so the hotfix can run while
 the pipeline is red. Everything else waits.
+
+## Draft cards
+
+Use --draft for work that should be on the board but must not be picked up yet. It skips
+the acceptance requirement and stores `draft: true` on the blob (a normal card omits the
+key entirely):
+
+~~~bash
+$ hive-tasks add --title "auth takes an object (spec first)" --draft
+auth-takes-an-object-dea2  [pending]  auth takes an object (spec first)
+  role: worker   owner: -   attempt: 0
+  draft: true (never ready, not claimable)
+~~~
+
+draft is a **flag, not a state**: the card still moves through pending/claimed/done/failed
+like any other, but ready and next never return it and claim refuses it with exit 2.
+list and show expose the flag. There is no un-draft command: to dispatch a parked card,
+remove it and add it again with --acceptance.
+
+plan --file takes the same rule per entry, and every entry may instead opt out with
+"draft": true; a missing acceptance refuses the whole plan and names the entry:
+
+~~~json
+[
+  { "key": "impl",  "title": "implement auth",    "acceptance": "npm test" },
+  { "key": "idea",  "title": "park the redesign", "draft": true }
+]
+~~~
 
 ## Review cards
 
 A review card tests another card. Link it when you create it:
 
 ~~~bash
-$ hive-tasks add --title "review auth" --role reviewer --review-of auth-takes-an-object-dea2
+$ hive-tasks add --title "review auth" --role reviewer --review-of auth-takes-an-object-dea2 --acceptance "npm test -- auth"
 ~~~
 
 reviewOf is stored, and the upstream id is added to after, so the review only becomes
@@ -181,7 +221,7 @@ One card can carry an ordered chain of stages instead of a single role. Every st
 role, an optional acceptance command and an optional onFail target:
 
 ~~~bash
-$ hive-tasks add --title "ship auth" --stage coder --stage tester:"npm test" --stage reviewer
+$ hive-tasks add --title "ship auth" --acceptance "npm test" --stage coder --stage tester:"npm test" --stage reviewer
 $ hive-tasks claim ship-auth-1a2b --agent agent-A     # the coder stage
 $ hive-tasks done ship-auth-1a2b                      # stage done, next stage opens, card stays pending
 $ hive-tasks ready --role tester                      # the same card, now routed to the tester

@@ -35,7 +35,7 @@ jobs:
           git config user.email ci@example.com
           git config user.name CI
           echo a > a.txt && git add -A && git commit -qm base
-          id="$(node "$GITHUB_WORKSPACE/bin/hive-tasks.js" add --title ci --scope a.txt | head -1 | cut -d' ' -f1)"
+          id="$(node "$GITHUB_WORKSPACE/bin/hive-tasks.js" add --title ci --scope a.txt --acceptance true | head -1 | cut -d' ' -f1)"
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" claim "$id" --agent ci
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" done "$id"
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" list --json

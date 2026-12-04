@@ -68,23 +68,23 @@ test("add --stage builds a chain and list --json exposes the stage fields", () =
 
 test("bad stage input is refused without writing a card", () => {
   const dir = makeRepo();
-  const both = tasks(dir, ["add", "--title", "both", "--stage", "coder", "--stages", "x.json"]);
+  const both = tasks(dir, ["add", "--title", "both", "--acceptance", "true", "--stage", "coder", "--stages", "x.json"]);
   assert.equal(both.status, 2);
   assert.match(both.stderr, /not both/);
 
-  const emptyRole = tasks(dir, ["add", "--title", "empty", "--stage", ":accept"]);
+  const emptyRole = tasks(dir, ["add", "--title", "empty", "--acceptance", "true", "--stage", ":accept"]);
   assert.equal(emptyRole.status, 2);
   assert.match(emptyRole.stderr, /needs a role/);
 
-  const badKey = tasks(dir, ["add", "--title", "bad", "--stages", writeStages(dir, [{ key: "Code!", role: "coder" }])]);
+  const badKey = tasks(dir, ["add", "--title", "bad", "--acceptance", "true", "--stages", writeStages(dir, [{ key: "Code!", role: "coder" }])]);
   assert.equal(badKey.status, 2);
   assert.match(badKey.stderr, /key matching/);
 
-  const badOnFail = tasks(dir, ["add", "--title", "bad", "--stages", writeStages(dir, [{ key: "code", role: "coder", onFail: "nope" }])]);
+  const badOnFail = tasks(dir, ["add", "--title", "bad", "--acceptance", "true", "--stages", writeStages(dir, [{ key: "code", role: "coder", onFail: "nope" }])]);
   assert.equal(badOnFail.status, 2);
   assert.match(badOnFail.stderr, /onFail target is not in this chain/);
 
-  const missingFile = tasks(dir, ["add", "--title", "bad", "--stages", path.join(dir, "missing.json")]);
+  const missingFile = tasks(dir, ["add", "--title", "bad", "--acceptance", "true", "--stages", path.join(dir, "missing.json")]);
   assert.equal(missingFile.status, 2);
   assert.match(missingFile.stderr, /could not read stages file/);
 

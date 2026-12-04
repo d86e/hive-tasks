@@ -21,7 +21,7 @@ export function now() {
   return new Date().toISOString();
 }
 
-export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages }) {
+export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages, draft }) {
   if (!title || !title.trim()) throw new Error("title is required");
   const time = now();
   const firstRole = Array.isArray(stages) && stages[0] ? stages[0].role : null;
@@ -48,10 +48,19 @@ export function create({ title, goal, role, scope, after, priority, createdBy, t
     createdAt: time,
     updatedAt: time,
   };
+  // draft is an optional flag, never a state: a draft card keeps the normal
+  // pending/claimed/done/failed machine but is never dispatched. Normal cards
+  // omit the key entirely, exactly like the other optional fields.
+  if (draft) task.draft = true;
   // A card without stages is untouched: no stage fields are stored at all, so
   // 1.3.0 blobs and 1.4.0 legacy blobs are identical.
   if (stages && stages.length > 0) Object.assign(task, initialStageFields(stages));
   return task;
+}
+
+/** A draft is a flag, not a state: it only removes the card from dispatch. */
+export function isDraft(task) {
+  return Boolean(task && task.draft === true);
 }
 
 /** A claimed card whose claim expired can be taken over by the next agent. */
@@ -72,6 +81,8 @@ function depsDone(task, byId) {
  * (pending, or claimed and expired so it can be recovered).
  */
 export function isReady(task, byId, { modeFree = true, now = Date.now() } = {}) {
+  // A draft never enters a dispatch computation, whatever its state.
+  if (isDraft(task)) return false;
   const claimable = task.state === "pending" || isReclaimable(task, now);
   if (!claimable) return false;
   if (!depsDone(task, byId)) return false;

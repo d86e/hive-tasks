@@ -32,13 +32,15 @@ agent 跑到一半崩了。第 4 个任务做完了吗？没人知道。另一�
 
 ```bash
 npx hive-tasks init
-npx hive-tasks add --title "auth 改成对象入参" --role coder --scope src/auth.ts
+npx hive-tasks add --title "auth 改成对象入参" --role coder --scope src/auth.ts --acceptance "npm test -- auth"
 ```
+
+除了草稿卡，每张卡都必须带 `--acceptance`：卡片必须说明它如何被判定。
 
 ## 60 秒体验
 
 ```bash
-$ hive-tasks add --title "auth 改成对象入参" --role coder --scope src/auth.ts
+$ hive-tasks add --title "auth 改成对象入参" --role coder --scope src/auth.ts --acceptance "npm test -- auth"
 auth-takes-an-object-dea2  [pending]  auth 改成对象入参
 
 $ hive-tasks ready
@@ -51,7 +53,7 @@ auth-takes-an-object-dea2  [claimed]  auth 改成对象入参
 $ hive-tasks claim auth-takes-an-object-dea2 --agent agent-B
 hive-tasks: task auth-takes-an-object-dea2 is claimed      # 退出码 2
 
-$ hive-tasks add --title "token 测试" --role tester --after auth-takes-an-object-dea2
+$ hive-tasks add --title "token 测试" --role tester --after auth-takes-an-object-dea2 --acceptance "npm test -- token"
 $ hive-tasks ready
 Nothing ready.
 
@@ -64,29 +66,29 @@ token-tests-ba66                  pending  tester     token 测试
 
 | 命令 | 效果 |
 | --- | --- |
-| add --title T [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 建卡；--review-of 挂到它要评审的卡上；--stage/--stages 建阶段链 |
-| list [--state S] [--role R] [--json] | 所有卡 |
-| show <id> [--json] | 单张卡、它的阶段链，以及解析到的角色来源 |
-| ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 卡，按优先级、再按时间排序 |
+| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--priority N] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 建卡；非草稿卡必须带 --acceptance，--draft 建草稿卡；--review-of 挂到它要评审的卡上；--stage/--stages 建阶段链 |
+| list [--state S] [--role R] [--json] | 所有卡，含草稿 |
+| show <id> [--json] | 单张卡、它的阶段链、draft 标记，以及解析到的角色来源 |
+| ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿卡，按优先级、再按时间排序 |
 | next [--role R] | 只给最优的那一张 |
 | claim <id> --agent A [--ttl 5m] | 先卡片 CAS，再把 scope 路径公告到 hive-consensus 看板 |
 | renew <id> [--ttl 5m] | 续期认领，长任务不会被抢 |
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放认领的公告、记录 resultCommit；带阶段的卡会打开下一阶段；--verify 先跑当前阶段的验收 |
-| plan --file plan.json | 一次事务创建整棵依赖树 |
+| plan --file plan.json | 一次事务创建整棵依赖树；每个 entry 需要 --acceptance，除非设置 "draft": true |
 | fail <id> --reason R | 失败是数据：attempt 保留；阶段有已 done 的 onFail 目标时改为回退 |
 | retry <id> [--stage KEY] | failed 回到 pending（或把链复位到 KEY） |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的公告；带阶段的卡复位到 KEY（默认第一阶段） |
 | rm <id> [--force] [--json] | 删除 pending/failed/done 的卡；claimed 的卡默认拒绝（退出码 2），加 --force 会先释放公告再删 |
 
-退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze）。
+退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、依赖缺失、模式 freeze、缺 --acceptance、认领草稿卡）。
 
 ## 资源 key
 
 scope 里通常放路径，但租约层并不关心内容：任何稳定字符串都行。共享资源用前缀表达：
 
 ~~~bash
-hive-tasks add --title "起 dev server" --scope src/web --scope resource:port:3000
-hive-tasks add --title "跑迁移"        --scope resource:db:dev
+hive-tasks add --title "起 dev server" --acceptance "curl -sf localhost:3000/health" --scope src/web --scope resource:port:3000
+hive-tasks add --title "跑迁移"        --acceptance "npm run migrate:verify" --scope resource:db:dev
 ~~~
 
 两张卡写了同一个资源，可以同时被认领：后一次认领会公告这个 key，并把人家的存活公告作为 overlap 返回。不需要额外的东西：没有守护进程去盯端口，也没有认领会因此被拒。
@@ -134,13 +136,14 @@ hive-tasks: task working-card-9f8e is claimed by agent-A; release or reopen it f
 $ hive-tasks rm working-card-9f8e --force     # 先释放认领时的租约，再删除
 ~~~
 
-pending、failed、done 的卡都可以删。claimed 的卡是**故意保护**的：要加
+pending、failed、done 的卡都可以删，草稿卡也可以（draft 是标记而不是状态）。
+claimed 的卡是**故意保护**的：要加
 --force 才删，并且会先释放这次认领持有的 hive 租约，不会留下孤儿租约。未知 id 退出码
 为 2；第二次删除会报 "no such task"，不会静默成功。
 
 ## 验收与冻结
 
-卡片可以带一条验收命令。**默认不执行**——卡片是仓库内容，默认执行等于让别人 push 一段代码就能在你机器上跑：
+每张新卡都必须带验收命令，或者以草稿方式创建。验收命令**默认不执行**——卡片是仓库内容，默认执行等于让别人 push 一段代码就能在你机器上跑：
 
 ~~~bash
 $ hive-tasks add --title "auth 改成对象入参" --acceptance "npm test -- auth"
@@ -148,14 +151,43 @@ $ hive-tasks done auth-takes-an-object-dea2 --verify      # 执行验收，记�
 $ hive-tasks done auth-takes-an-object-dea2               # 只记录 resultCommit
 ~~~
 
+这条规则是强制的：两个 flag 都不带时 add 退出码 2，且不写入任何卡。
+
+~~~bash
+$ hive-tasks add --title "auth 改成对象入参"
+hive-tasks: add: --acceptance is required (or pass --draft for a draft card)   # 退出码 2
+~~~
+
 hive 处于 freeze 模式时，ready 只返回带 fix 标签的卡，让热修能跑、其余等待。
+
+## 草稿卡
+
+用 --draft 表示"先挂到看板、但还不该被认领"的活。它跳过验收要求，并在 blob 里存 `draft: true`（普通卡完全不写这个 key）：
+
+~~~bash
+$ hive-tasks add --title "auth 改成对象入参（先写 spec）" --draft
+auth-takes-an-object-dea2  [pending]  auth 改成对象入参（先写 spec）
+  role: worker   owner: -   attempt: 0
+  draft: true (never ready, not claimable)
+~~~
+
+draft 是**标记而不是状态**：卡片仍然走 pending/claimed/done/failed 四态，但 ready 和 next 永远不返回它，claim 会以退出码 2 拒绝它；list 和 show 会暴露这个标记。没有"取消草稿"命令：要让搁置的卡进入队列，rm 掉再用 --acceptance 重新建卡。
+
+plan --file 对每个 entry 套用同样的规则，也可以改用 "draft": true 豁免；缺 acceptance 会拒绝整份 plan，并指出是哪个 entry：
+
+~~~json
+[
+  { "key": "impl",  "title": "实现 auth",    "acceptance": "npm test" },
+  { "key": "idea",  "title": "搁置重构",     "draft": true }
+]
+~~~
 
 ## 评审回流（review-of）
 
 评审卡可以指向它要测的卡：
 
 ~~~bash
-$ hive-tasks add --title "评审 auth" --role reviewer --review-of auth-takes-an-object-dea2
+$ hive-tasks add --title "评审 auth" --role reviewer --review-of auth-takes-an-object-dea2 --acceptance "npm test -- auth"
 ~~~
 
 reviewOf 会存进卡里，同时把上游 id 补进 after——实现 done 之前评审卡不会 ready。评审
@@ -167,7 +199,7 @@ reviewOf 会存进卡里，同时把上游 id 补进 after——实现 done 之�
 一张卡可以带一条有序的阶段链，每个阶段有自己的角色、可选验收命令和可选 onFail 目标：
 
 ~~~bash
-$ hive-tasks add --title "上线 auth" --stage coder --stage tester:"npm test" --stage reviewer
+$ hive-tasks add --title "上线 auth" --acceptance "npm test" --stage coder --stage tester:"npm test" --stage reviewer
 $ hive-tasks claim ship-auth-1a2b --agent agent-A     # coder 阶段
 $ hive-tasks done ship-auth-1a2b                      # 本阶段完成，下一阶段打开，卡仍是 pending
 $ hive-tasks ready --role tester                      # 同一张卡，现在路由给 tester

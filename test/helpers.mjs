@@ -35,8 +35,12 @@ export function makeRepo() {
   return dir;
 }
 
+// add requires --acceptance unless --draft; tests that do not care about the
+// requirement get a trivially passing command (tests that check the rule call
+// tasks() directly so they see the refusal).
 export function add(cwd, args = []) {
-  const result = tasks(cwd, ["add", ...args]);
+  const hasRuleFlag = args.includes("--acceptance") || args.includes("--draft");
+  const result = tasks(cwd, ["add", ...(hasRuleFlag ? args : [...args, "--acceptance", "true"])]);
   if (result.status !== 0) throw new Error("add failed: " + result.stderr);
   return result.stdout.split("\n")[0].split(/\s+/)[0];
 }

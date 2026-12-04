@@ -277,9 +277,9 @@ test("plan creates a whole DAG in one transaction", () => {
   const dir = makeRepo();
   const file = path.join(dir, "plan.json");
   fs.writeFileSync(file, JSON.stringify([
-    { key: "schema", title: "migrate schema", role: "coder" },
-    { key: "api", title: "update api", role: "coder", after: ["schema"] },
-    { key: "tests", title: "write tests", role: "tester", after: ["api"], priority: 5 },
+    { key: "schema", title: "migrate schema", role: "coder", acceptance: "true" },
+    { key: "api", title: "update api", role: "coder", after: ["schema"], acceptance: "true" },
+    { key: "tests", title: "write tests", role: "tester", after: ["api"], priority: 5, acceptance: "true" },
   ]));
   const created = tasks(dir, ["plan", "--file", file]);
   assert.equal(created.status, 0, created.stderr);

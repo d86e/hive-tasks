@@ -4,7 +4,7 @@ import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { listRaw, mutate, readTask } from "./store.js";
-import { create, isReady, isReclaimable, order, reopenPatch, transition } from "./task.js";
+import { create, isDraft, isReady, isReclaimable, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
   currentStage,
@@ -30,8 +30,8 @@ const USAGE = [
   "",
   "USAGE",
   "  hive-tasks init                                  create .hive/ and the AGENTS.md section",
-  "  hive-tasks add --title T [--role R] [--scope P]... [--after ID]... [--review-of ID]",
-  "                    [--tag T] [--priority N] [--goal G] [--acceptance CMD]",
+  "  hive-tasks add --title T (--acceptance CMD | --draft) [--role R] [--scope P]...",
+  "                    [--after ID]... [--review-of ID] [--tag T] [--priority N] [--goal G]",
   "                    [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]",
   "  hive-tasks list [--json] [--state S] [--role R]",
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
@@ -39,7 +39,8 @@ const USAGE = [
   "  hive-tasks next [--role R] [--json]              the single best candidate",
   "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then announce scope paths",
   "  hive-tasks renew <id> [--ttl 5m]                 extend a claim",
-  "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction",
+  "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction;",
+  "                                                   every entry needs acceptance unless draft: true",
   "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
   "  hive-tasks fail <id> --reason R",
   "  hive-tasks retry <id> [--stage KEY]              failed back to pending",
@@ -47,6 +48,11 @@ const USAGE = [
   "                                      any state back to pending, attempt+1; a staged card",
   "                                      resets to KEY (default the first stage)",
   "  hive-tasks rm <id> [--force] [--json]            delete a card; a claimed card needs --force",
+  "",
+  "CARD RULES",
+  "  add requires --acceptance unless --draft is passed; done --verify runs the command.",
+  "  --draft stores draft: true: the card stays on the board but is never ready, next or",
+  "  claimable. Draft is a flag, not a state: pending/claimed/done/failed are unchanged.",
   "",
   "ENVIRONMENT",
   "  HIVE_AGENT=name   identity used for claims",
@@ -64,7 +70,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], after: [], tags: [], stageArgs: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null };
+  const out = { args: [], scopes: [], after: [], tags: [], stageArgs: [], json: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: 0, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, draft: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -74,6 +80,7 @@ function parse(argv) {
     else if (arg === "--review-of") out.reviewOf = value(argv, i++, arg);
     else if (arg === "--tag") out.tags.push(value(argv, i++, arg));
     else if (arg === "--acceptance") out.acceptance = value(argv, i++, arg);
+    else if (arg === "--draft") out.draft = true;
     else if (arg === "--verify") out.verify = true;
     else if (arg === "--file") out.file = value(argv, i++, arg);
     else if (arg === "--stages") out.stagesFile = value(argv, i++, arg);
@@ -112,6 +119,11 @@ function summarize(text) {
 function reviewFailureReason(reason) {
   const detail = summarize(reason);
   return detail ? "test failed: " + detail : "test failed";
+}
+
+/** One message for both the preview and the CAS: a draft is never dispatchable. */
+function draftClaimMessage(id) {
+  return "task " + id + " is a draft and cannot be claimed (rm it and re-add with --acceptance)";
 }
 
 function board(repo) {
@@ -154,6 +166,7 @@ function printTask(task, json, extra = {}, extraLines = []) {
       process.stdout.write(indent + "chain: " + task.stages.map((entry) => entry.key + ":" + entry.state).join(" -> ") + "\n");
     }
   }
+  if (task.draft) process.stdout.write(indent + "draft: true (never ready, not claimable)\n");
   if (task.scope.length) process.stdout.write(indent + "scope: " + task.scope.join(", ") + "\n");
   if (task.after.length) process.stdout.write(indent + "after: " + task.after.join(", ") + "\n");
   if (task.reviewOf) process.stdout.write(indent + "review-of: " + task.reviewOf + "\n");
@@ -213,8 +226,13 @@ function run(argv) {
     if (!Array.isArray(plan) || plan.length === 0) fail("plan must be a non-empty JSON array", 2);
 
     const keys = new Map();
-    const drafts = plan.map((entry) => {
-      if (!entry || !entry.title) fail("every plan entry needs a title", 2);
+    const drafts = plan.map((entry, index) => {
+      const where = "plan[" + index + "]";
+      if (!entry || !entry.title) fail(where + " needs a title", 2);
+      const isDraftEntry = entry.draft === true;
+      if (!entry.acceptance && !isDraftEntry) {
+        fail(where + " (\"" + entry.title + "\"): acceptance is required (or set \"draft\": true)", 2);
+      }
       let task;
       try {
         task = create({
@@ -226,6 +244,7 @@ function run(argv) {
           priority: entry.priority,
           tags: entry.tags || [],
           acceptance: entry.acceptance || "",
+          draft: isDraftEntry,
           createdBy: options.agent || process.env.HIVE_AGENT || "planner",
           stages: entry.stages,
         });
@@ -354,6 +373,11 @@ function run(argv) {
 
   if (command === "add") {
     if (!options.title) fail("--title is required", 2);
+    // Mechanical enforcement of the acceptance rule: a card that can be dispatched
+    // must say how it will be judged, unless it is deliberately parked as a draft.
+    if (!options.acceptance && !options.draft) {
+      fail("add: --acceptance is required (or pass --draft for a draft card)", 2);
+    }
     if (options.reviewOf && !readTask(repo, options.reviewOf)) fail("no such task: " + options.reviewOf, 2);
     if (options.stageArgs.length && options.stagesFile) fail("use --stage or --stages, not both", 2);
     let stages = null;
@@ -375,6 +399,7 @@ function run(argv) {
       tags: options.tags,
       acceptance: options.acceptance || "",
       reviewOf: options.reviewOf,
+      draft: options.draft,
       createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
       stages,
     });
@@ -404,7 +429,7 @@ function run(argv) {
       return process.stdout.write(JSON.stringify(rows, null, 2) + "\n");
     }
     if (limited.length === 0) return process.stdout.write(command === "ready" ? "Nothing ready.\n" : "No tasks.\n");
-    for (const task of limited) process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + "\n");
+    for (const task of limited) process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + (task.draft ? "  [draft]" : "") + "\n");
     return;
   }
 
@@ -438,6 +463,7 @@ function run(argv) {
 
     const preview = readTask(repo, id);
     if (!preview) fail("no such task: " + id, 2);
+    if (isDraft(preview)) fail(draftClaimMessage(id), 2);
     if (readMode(repo) === "freeze" && !options.force && !(preview.tags || []).includes("fix")) {
       fail("mode is freeze: only fix-tagged cards may be claimed (use --force to override)", 2);
     }
@@ -454,6 +480,7 @@ function run(argv) {
         const map = byId(tasks);
         const task = map.get(id);
         if (!task) throw new Error("no such task: " + id);
+        if (isDraft(task)) throw new Error(draftClaimMessage(id));
         const canReclaim = isReclaimable(task);
         if (task.state !== "pending" && !canReclaim) throw new Error("task " + id + " is " + task.state + stageOf(task));
         if (isStaged(task) && task.stageState !== "pending" && !(task.stageState === "claimed" && canReclaim)) {
