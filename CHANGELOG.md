@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Documentation aligned with the current implementation. README.md, README.zh-CN.md and
+  SPEC.md now use "task" throughout, describe the four states (pending, claimed, done,
+  failed), the required `--acceptance`/`--draft` rule, drafts as a flag, stage chains
+  and role fallback, `stateChangedAt`, reopen/review-of and `rm`. Statements without
+  code support were corrected (for example the missing-dependency "data error", the
+  "never starts a process" claim and the generated id length). No behaviour or protocol
+  change.
+
 ## [1.8.1] - 2026-12-04
 
 ### Added
