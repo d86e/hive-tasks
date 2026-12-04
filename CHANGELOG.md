@@ -55,6 +55,10 @@ All notable changes to this project are documented here. The format follows
 
 - Not published to npm in this change.
 
+### Published
+
+- npm: `hive-tasks@1.9.0` on 2026-12-04.
+
 ## [1.8.1] - 2026-12-04
 
 ### Added
