@@ -47,6 +47,7 @@ export function create({ title, goal, role, scope, after, priority, createdBy, t
     createdBy: createdBy || "unknown",
     createdAt: time,
     updatedAt: time,
+    stateChangedAt: time,
   };
   // draft is an optional flag, never a state: a draft card keeps the normal
   // pending/claimed/done/failed machine but is never dispatched. Normal cards
@@ -97,9 +98,22 @@ export function order(a, b) {
   return a.createdAt < b.createdAt ? -1 : 1;
 }
 
+/**
+ * The lane a card is in: its state plus the current stage and stage state. A
+ * stage advance can keep the card pending, so state alone is not enough.
+ */
+function laneKey(task) {
+  return [task.state, task.stage == null ? "" : task.stage, task.stageState == null ? "" : task.stageState].join("\u0000");
+}
+
 export function transition(task, next, patch = {}) {
   if (!STATES.includes(next)) throw new Error("unknown state: " + next);
-  return { ...task, ...patch, state: next, updatedAt: now() };
+  const updated = { ...task, ...patch, state: next };
+  // stateChangedAt tracks real lane/stage moves only; a patch that leaves the
+  // lane alone (a reason, a verdict, metadata) must not reset it.
+  if (laneKey(updated) !== laneKey(task)) updated.stateChangedAt = now();
+  updated.updatedAt = now();
+  return updated;
 }
 
 /**

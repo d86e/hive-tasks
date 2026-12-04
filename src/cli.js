@@ -147,9 +147,16 @@ function readyList(repo, tasks, { role } = {}) {
     .sort(order);
 }
 
-/** JSON/print view of a card: stages, stage and stageState are always present. */
+/**
+ * JSON/print view of a card: stages, stage and stageState are always present.
+ * Cards written before 1.8.1 have no stateChangedAt; they read as updatedAt.
+ */
 function viewTask(task) {
-  return { ...task, ...stageView(task) };
+  return {
+    ...task,
+    ...stageView(task),
+    stateChangedAt: task.stateChangedAt || task.updatedAt,
+  };
 }
 
 function printTask(task, json, extra = {}, extraLines = []) {

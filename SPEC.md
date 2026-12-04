@@ -1,6 +1,6 @@
 # hive-tasks protocol
 
-Status: implemented, 1.8.0. Protocol version v1 (card blobs keep `v: 1`).
+Status: implemented, 1.8.1. Protocol version v1 (card blobs keep `v: 1`).
 
 ## 1. Scope
 
@@ -71,6 +71,7 @@ Implementation sketch (plumbing, no working tree involved):
   "createdBy": "queen",
   "createdAt": "2026-12-03T15:00:00.000Z",
   "updatedAt": "2026-12-03T15:00:00.000Z",
+  "stateChangedAt": "2026-12-03T15:00:00.000Z",
 
   "stages": [
     { "key": "code", "role": "coder", "acceptance": "npm test", "state": "done" },
@@ -92,6 +93,7 @@ Implementation sketch (plumbing, no working tree involved):
 | attempt | incremented on every claim and every reopen, and on an onFail rewind; used to stop retry loops |
 | verdict | pass or fail, copied from the hive verdict when the card itself is done |
 | reason | why the card is in its current state: the text passed to fail or reopen, or "test failed: ..." after a review reflow |
+| stateChangedAt | ISO time of the last real lane or stage change: claim, done, fail, retry, reopen and stage transitions, including a stage advance that keeps the card pending. Metadata-only updates do not move it. Cards written before 1.8.1 do not store it and readers fall back to updatedAt |
 | reviewOf | id of the card this review card tests; the id is also added to after, so the review is ready only when its upstream is done |
 | tags | free labels; "fix" is special (see mode) |
 | acceptance | shell command used by done --verify when the card has no stages. Required when the card is created, unless the card is a draft |
@@ -131,6 +133,8 @@ Fields at the end are only stored when the card has stages. A card created witho
 Stage state and card state move together for the current stage: a claimed stage means
 card state claimed, a failed stage without a rewind means card state failed, and so on.
 Once a non-final stage is done the card returns to pending while the next stage opens.
+The card's stateChangedAt moves whenever this lane or the current stage really changes,
+so a stage advance that keeps the card pending is still recorded.
 
 ### 3.2 Draft cards
 

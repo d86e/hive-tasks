@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-04
+
+### Added
+
+- `stateChangedAt` (ISO timestamp) on every card: the last time the card really moved
+  lane or stage (claim, done, fail, retry, reopen and stage transitions, including a
+  stage advance that keeps the card pending). Metadata-only updates such as renew leave
+  it unchanged. list/show/next/ready JSON expose it.
+- Legacy cards written before 1.8.1 have no field; the read side falls back to
+  `updatedAt`.
+
+### Tests
+
+- 52 node:test scenarios: the 48 from 1.8.0 unchanged, plus test/state-changed.test.mjs
+  covering lane changes, a stage advance while the card stays pending, renew and a
+  title-only metadata edit not moving it, and the updatedAt fallback for legacy cards.
+
 ## [1.8.0] - 2026-12-04
 
 ### Added
