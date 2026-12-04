@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format follows
   by different agents (both claimed, both visible on the hive board, overlap reported)
   and release ownership for a superseded announcement.
 
+### Published
+
+- npm: `hive-tasks@1.7.0` on 2026-12-04.
+
 ## [1.6.0] - 2026-12-04
 
 ### Changed
