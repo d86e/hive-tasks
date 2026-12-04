@@ -33,6 +33,10 @@ All notable changes to this project are documented here. The format follows
   covering lane changes, a stage advance while the card stays pending, renew and a
   title-only metadata edit not moving it, and the updatedAt fallback for legacy cards.
 
+### Published
+
+- npm: `hive-tasks@1.8.1` on 2026-12-04.
+
 ## [1.8.0] - 2026-12-04
 
 ### Added
