@@ -35,7 +35,17 @@ jobs:
           git config user.email ci@example.com
           git config user.name CI
           echo a > a.txt && git add -A && git commit -qm base
-          id="$(node "$GITHUB_WORKSPACE/bin/hive-tasks.js" add --title ci --scope a.txt --acceptance true | head -1 | cut -d' ' -f1)"
+          # Capture the whole output before parsing. Piping the CLI's stdout into
+          # head closes the pipe while the CLI is still printing the card, and a
+          # fast runner turns that into an unhandled EPIPE (exit 1) instead of a
+          # failed assertion.
+          add_out="$(node "$GITHUB_WORKSPACE/bin/hive-tasks.js" add --title ci --scope a.txt --acceptance true)"
+          printf '%s\n' "$add_out"
+          read -r id _rest <<< "$add_out"
+          if [ -z "$id" ]; then
+            echo "could not parse the new card id from: $add_out" >&2
+            exit 1
+          fi
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" claim "$id" --agent ci
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" done "$id"
           node "$GITHUB_WORKSPACE/bin/hive-tasks.js" list --json
