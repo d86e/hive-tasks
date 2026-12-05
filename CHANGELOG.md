@@ -44,6 +44,10 @@ All notable changes to this project are documented here. The format follows
   must write no event or presence ref.
 - `test/pagination.test.mjs` was rewritten for the read-only index, validation, skipped
   rows, `reindex`, strict flags and the 100k `ready --limit`/page/counts budget.
+### Published
+
+- npm: `hive-tasks@1.11.0` on 2026-12-06.
+
 ## [1.10.0] - 2026-12-06
 
 ### Added
