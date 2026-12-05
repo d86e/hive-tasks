@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `HIVE_EVENT_ACTOR` decouples event `actor` from the task owner/claim identity; the
+  runner sets it to `worker:<role>` for worker CLI calls while the claim owner stays
+  the runner identity.
+
 ### Changed
 
 - Documentation aligned with the current implementation. README.md, README.zh-CN.md and

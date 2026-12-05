@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
-import { listRaw, mutate, readTask } from "./store.js";
+import { DEFAULT_PAGE_LIMIT, listRaw, mutate, readTask, readTaskPage, summarizeIndex } from "./store.js";
 import { create, isDraft, isReady, isReclaimable, isSuperseded, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
@@ -41,7 +41,9 @@ const USAGE = [
   "                                                   task is superseded and points at the first subtask",
   "  hive-tasks supersede <id> --reason R [--replaced-by ID]",
   "                                                   retire a task without done/failed; never dispatched",
-  "  hive-tasks list [--json] [--state S] [--role R]",
+  "  hive-tasks list [--json] [--state S] [--role R] [--limit N] [--cursor C]",
+  "                                                   a page of tasks newest stateChangedAt first",
+  "  hive-tasks counts [--json]                       per-state counts + the oldest pending task",
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
@@ -81,7 +83,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, cursor: null, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -112,6 +114,7 @@ function parse(argv) {
     else if (arg === "--state") out.state = value(argv, i++, arg);
     else if (arg === "--role") out.role = value(argv, i++, arg);
     else if (arg === "--limit") out.limit = Number(value(argv, i++, arg));
+    else if (arg === "--cursor") out.cursor = Number(value(argv, i++, arg));
     else if (arg === "--title") out.title = value(argv, i++, arg);
     else if (arg === "--goal") out.goal = value(argv, i++, arg);
     else if (arg === "--priority") out.priority = Number(value(argv, i++, arg));
@@ -119,6 +122,11 @@ function parse(argv) {
     else out.args.push(arg);
   }
   return out;
+}
+
+function eventActor(fallback) {
+  const value = (process.env.HIVE_EVENT_ACTOR || '').trim();
+  return value !== '' ? value : (fallback || 'unknown');
 }
 
 function identity(repo, explicit) {
@@ -491,7 +499,7 @@ function run(argv) {
       return [...tasks, ...drafts.map((draft) => draft.task)];
     });
     if (!result.ok) fail("could not write the task board");
-    append(repo, { actor: "planner", kind: "task_plan", count: drafts.length });
+    append(repo, { actor: eventActor("planner"), kind: "task_plan", count: drafts.length });
     for (const draft of drafts) process.stdout.write(draft.task.id + "  " + draft.task.title + "\n");
     return;
   }
@@ -506,7 +514,7 @@ function run(argv) {
     if (current.state !== "claimed" || current.owner !== agent) fail("task " + id + " is not claimed by " + agent, 2);
     const result = mutate(repo, (tasks) => tasks.map((entry) => (entry.id === id ? { ...entry, claimedUntil: new Date(Date.now() + ttlMs).toISOString(), updatedAt: new Date().toISOString() } : entry)));
     if (!result.ok) fail("could not renew " + id);
-    append(repo, { actor: agent, kind: "task_renew", task: id });
+    append(repo, { actor: eventActor(agent), kind: "task_renew", task: id });
     process.stdout.write(id + " renewed for " + Math.round(ttlMs / 1000) + "s\n");
     return;
   }
@@ -525,7 +533,7 @@ function run(argv) {
     // Legacy cards keep the idempotent no-op. A staged card always resets to
     // the requested stage (default the first), so a chain can be re-run.
     if (!isStaged(current) && current.state === "pending") {
-      append(repo, { actor: agent, kind: "reopen", task: id, reason, noop: true });
+      append(repo, { actor: eventActor(agent), kind: "reopen", task: id, reason, noop: true });
       return printTask(current, options.json);
     }
 
@@ -549,13 +557,13 @@ function run(argv) {
     if (!result.ok) fail("could not reopen " + id);
 
     if (!reopened) {
-      append(repo, { actor: agent, kind: "reopen", task: id, reason, noop: true });
+      append(repo, { actor: eventActor(agent), kind: "reopen", task: id, reason, noop: true });
       return printTask(readTask(repo, id), options.json);
     }
 
     // A claimed card may still hold announcements; release exactly the claim we reset.
     if (previous.state === "claimed") releaseLeases(repo, { paths: previous.scope, agent: previous.owner || agent });
-    append(repo, { actor: agent, kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt, stage: isStaged(reopened) ? reopened.stage : undefined });
+    append(repo, { actor: eventActor(agent), kind: "reopen", task: id, from: previous.state, reason, attempt: reopened.attempt, stage: isStaged(reopened) ? reopened.stage : undefined });
     return printTask(reopened, options.json);
   }
 
@@ -591,7 +599,7 @@ function run(argv) {
     // --force deletes a claimed card only after releasing exactly the announcements
     // that claim holds, so a forced delete cannot strand them.
     if (deleted.state === "claimed") releaseLeases(repo, { paths: deleted.scope, agent: deleted.owner || agent });
-    append(repo, { actor: agent, kind: "task_delete", task: id, id, state: deleted.state });
+    append(repo, { actor: eventActor(agent), kind: "task_delete", task: id, id, state: deleted.state });
     if (options.json) return process.stdout.write(JSON.stringify({ ...viewTask(deleted), deleted: true }, null, 2) + "\n");
     return process.stdout.write(id + "  deleted  [" + deleted.state + "]  " + deleted.title + "\n");
   }
@@ -660,7 +668,7 @@ function run(argv) {
     if (fields.length > 0) {
       const changed = {};
       for (const name of fields) changed[name] = true;
-      append(repo, { actor, kind: "task_edit", task: id, fields: changed });
+      append(repo, { actor: eventActor(actor), kind: "task_edit", task: id, fields: changed });
     }
     return printTask(updated, options.json);
   }
@@ -721,7 +729,7 @@ function run(argv) {
       fail(error.message, 2);
     }
 
-    const event = { actor, kind: "task_split", task: id, cards: cards.map((card) => card.id), kept: Boolean(options.keep) };
+    const event = { actor: eventActor(actor), kind: "task_split", task: id, cards: cards.map((card) => card.id), kept: Boolean(options.keep) };
     if (!options.keep) event.replacedBy = cards[0].id;
     append(repo, event);
     if (options.json) {
@@ -762,7 +770,7 @@ function run(argv) {
     } catch (error) {
       fail(error.message, 2);
     }
-    const event = { actor, kind: "task_supersede", task: id, reason };
+    const event = { actor: eventActor(actor), kind: "task_supersede", task: id, reason };
     if (updated.replacedBy) event.replacedBy = updated.replacedBy;
     append(repo, event);
     return printTask(updated, options.json);
@@ -806,11 +814,37 @@ function run(argv) {
       return [...tasks, task];
     });
     if (!result.ok) fail("could not write the task board (too much contention)");
-    append(repo, { actor: task.createdBy, kind: "task_add", task: task.id, stages: isStaged(task) ? task.stages.length : undefined });
+    append(repo, { actor: eventActor(task.createdBy), kind: "task_add", task: task.id, stages: isStaged(task) ? task.stages.length : undefined });
     return printTask(task, options.json);
   }
 
   if (command === "list" || command === "ready") {
+    // Paginated list: the index filters/orders/counts, and only the page's
+    // cards are parsed, so a page costs the same on a 10-task board and a
+    // 100k-task board.
+    if (command === "list" && (options.limit !== null || options.cursor !== null)) {
+      const limit = options.limit === null ? DEFAULT_PAGE_LIMIT : options.limit;
+      if (!Number.isInteger(limit) || limit <= 0) fail("list: --limit must be a positive integer", 2);
+      const cursor = options.cursor === null ? 0 : options.cursor;
+      if (!Number.isInteger(cursor) || cursor < 0) fail("list: --cursor must be a non-negative integer", 2);
+      const page = readTaskPage(repo, { state: options.state, role: options.role, limit, cursor });
+      if (options.json) {
+        const payload = {
+          items: page.items.map((task) => viewTask(task)),
+          total: page.total,
+          cursor: page.cursor,
+          hasMore: page.hasMore,
+        };
+        return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+      }
+      if (page.items.length === 0) return process.stdout.write("No tasks.\n");
+      for (const task of page.items) {
+        const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
+        process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
+      }
+      process.stdout.write("\n" + page.items.length + " of " + page.total + " tasks" + (page.hasMore ? "; next cursor: " + page.cursor : "") + "\n");
+      return;
+    }
     const tasks = board(repo);
     const selected = command === "ready"
       ? readyList(repo, tasks, { role: options.role })
@@ -830,6 +864,17 @@ function run(argv) {
       const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
       process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
     }
+    return;
+  }
+
+  if (command === "counts") {
+    const summary = summarizeIndex(repo);
+    const payload = { total: summary.total, byState: summary.byState, superseded: summary.superseded, oldestPending: summary.oldestPending };
+    if (options.json) return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+    process.stdout.write("cards: " + summary.total + "\n");
+    for (const [state, count] of Object.entries(summary.byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
+    if (summary.superseded > 0) process.stdout.write("  " + "superseded".padEnd(8) + summary.superseded + "\n");
+    if (summary.oldestPending) process.stdout.write("oldest pending: " + summary.oldestPending.id + " (" + summary.oldestPending.createdAt + ")\n");
     return;
   }
 
@@ -911,7 +956,7 @@ function run(argv) {
     const announcements = claimLeases(repo, { paths: claimed.scope, agent, ttlMs, taskId: claimed.id });
     publishPresence(repo, { agent, task: claimed, state: "working", files: claimed.scope });
     append(repo, {
-      actor: agent,
+      actor: eventActor(agent),
       kind: "task_claim",
       task: claimed.id,
       attempt: claimed.attempt,
@@ -1032,13 +1077,13 @@ function run(argv) {
       addVerdict(repo, { sha: options.sha, result: options.verdict });
     }
     publishPresence(repo, { agent, task: current, state: outcome.targetState === "done" ? "idle" : "working", files: [] });
-    append(repo, { actor: agent, kind: "task_" + command, task: id, reason: options.reason || undefined, stage: isStaged(current) ? current.stage : undefined });
-    for (const event of outcome.events) append(repo, { actor: agent, task: id, ...event });
+    append(repo, { actor: eventActor(agent), kind: "task_" + command, task: id, reason: options.reason || undefined, stage: isStaged(current) ? current.stage : undefined });
+    for (const event of outcome.events) append(repo, { actor: eventActor(agent), task: id, ...event });
     if (command === "fail" && current.reviewOf && outcome.targetState === "failed") {
       if (upstreamReopened) {
-        append(repo, { actor: agent, kind: "reopen", task: upstreamReopened.id, from: "done", reason: upstreamReason, attempt: upstreamReopened.attempt, via: "review_failed" });
+        append(repo, { actor: eventActor(agent), kind: "reopen", task: upstreamReopened.id, from: "done", reason: upstreamReason, attempt: upstreamReopened.attempt, via: "review_failed" });
       }
-      append(repo, { actor: agent, kind: "review_failed", task: id, reviewOf: current.reviewOf, reopened: Boolean(upstreamReopened), reason: options.reason || undefined });
+      append(repo, { actor: eventActor(agent), kind: "review_failed", task: id, reviewOf: current.reviewOf, reopened: Boolean(upstreamReopened), reason: options.reason || undefined });
     }
 
     const finalCard = readTask(repo, id);
@@ -1051,25 +1096,14 @@ function run(argv) {
   }
 
   if (command === "stats") {
-    const items = board(repo);
-    const byState = {};
-    const byRole = {};
-    let superseded = 0;
-    let oldest = null;
-    for (const task of items) {
-      // Superseded tasks keep their lane but are counted separately, never as a
-      // state or role of the live board.
-      if (isSuperseded(task)) { superseded += 1; continue; }
-      byState[task.state] = (byState[task.state] || 0) + 1;
-      byRole[task.role] = (byRole[task.role] || 0) + 1;
-      if (task.state === "pending" && (!oldest || task.createdAt < oldest.createdAt)) oldest = task;
-    }
-    const summary = { total: items.length, byState, byRole, superseded, oldestPending: oldest ? { id: oldest.id, createdAt: oldest.createdAt } : null };
+    // Same shape as before, but from the lightweight index: no card blobs are
+    // parsed for a board-wide summary.
+    const summary = summarizeIndex(repo);
     if (options.json) return process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
     process.stdout.write("cards: " + summary.total + "\n");
-    for (const [state, count] of Object.entries(byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
-    if (superseded > 0) process.stdout.write("  " + "superseded".padEnd(8) + superseded + "\n");
-    if (oldest) process.stdout.write("oldest pending: " + oldest.id + " (" + oldest.createdAt + ")\n");
+    for (const [state, count] of Object.entries(summary.byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
+    if (summary.superseded > 0) process.stdout.write("  " + "superseded".padEnd(8) + summary.superseded + "\n");
+    if (summary.oldestPending) process.stdout.write("oldest pending: " + summary.oldestPending.id + " (" + summary.oldestPending.createdAt + ")\n");
     return;
   }
 
