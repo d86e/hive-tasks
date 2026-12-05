@@ -78,7 +78,7 @@ token-tests-ba66                  pending  tester     token tests
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
 | split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer cards; the parent is marked superseded unless --keep keeps it and gates the cards on it |
 | supersede <id> --reason R [--replaced-by ID] | retire a task without done/failed; it leaves ready, next and claim |
-| list [--state S] [--role R] [--json] [--limit N] [--cursor C] | every task, or one server-side page (`{ items, total, cursor, hasMore }`) newest stateChangedAt first |
+| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | every task, or one server-side live page (`{ items, total, cursor, hasMore, skipped }`) newest stateChangedAt first; superseded cards are hidden unless --include-superseded |
 | show <id> [--json] | one task, its stage chain, the draft and superseded flags, and the resolved role source |
 | ready [--limit N] [--role R] [--json] | pending, non-draft, non-superseded tasks whose dependencies are done, ordered by priority then age |
 | next [--role R] [--json] | the single best candidate |
@@ -90,7 +90,8 @@ token-tests-ba66                  pending  tester     token tests
 | retry <id> [--stage KEY] | failed back to pending (or reset a chain to KEY) |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's announcements; a staged task resets to KEY (default the first stage) |
 | rm <id> [--force] [--json] | delete a pending/failed/done task; a claimed task is refused (exit 2) unless --force, which releases its announcements first |
-| counts [--json] | per-state counts, the superseded count and the oldest pending task, from the lightweight index |
+| counts [--json] | live per-state counts, `live`, the superseded count and the oldest pending task, from the lightweight index |
+| reindex [--json] | rebuild and persist the derived task index; read commands never write it |
 | stats [--json] | counts by state and role, plus the oldest pending task (index-backed) |
 
 Exit codes: 0 success, 1 internal error, 2 refused (already claimed, wrong state, unknown
@@ -139,35 +140,45 @@ Large boards are served a page at a time. `--limit` and/or `--cursor` switch
 
 ~~~bash
 $ hive-tasks list --json --state pending --limit 50 --cursor 0
-{ "items": [ ... ], "total": 1234, "cursor": 50, "hasMore": true }
+{ "items": [ ... ], "total": 1234, "cursor": 50, "hasMore": true, "skipped": 0 }
 $ hive-tasks list --json --state pending --limit 50 --cursor 50   # next page
 ~~~
 
 - rows are ordered by `stateChangedAt` descending, ties broken by id so a walk is
   deterministic;
-- `cursor` is the numeric offset printed by the previous page; `--limit` must be a
-  positive integer (default 50 when only `--cursor` is given), `--cursor` a
-  non-negative integer;
-- `total` is the filtered count, so the caller knows how many pages remain;
+- `cursor` is the numeric offset printed by the previous page; `--limit` and
+  `--cursor` only accept decimal integers in their documented ranges (`0x10`, `1e1`,
+  `+3`, `2.0`, a padded `" 5 "` and `-0` are refused);
+- `total` is the filtered live count, so the caller knows how many pages remain;
+- superseded cards are hidden by default, so the page total matches `counts`;
+  `--include-superseded` returns the inventory view instead;
 - only the page's cards are read from git; filtering, ordering and the total come from
-  a lightweight index (`refs/hive/v1/tasks-index`), which is written with every board
-  write and rebuilt once when missing or stale.
+  a lightweight index (`refs/hive/v1/tasks-index`). Read commands never write that
+  index — a missing/stale/corrupt one is rebuilt in memory for that command and
+  `reindex` persists it; a read-only checkout with no usable index fails with a clear
+  error. A row whose card id disagrees with the tree entry is counted in `skipped`
+  (and `show` refuses it) instead of disappearing silently.
 
 A `list` without `--limit`/`--cursor` keeps returning the full array. `counts --json`
 returns the per-state numbers from that index without parsing any card:
 
 ~~~bash
 $ hive-tasks counts --json
-{ "total": 1234, "byState": { "pending": 1200, "claimed": 3, "done": 30, "failed": 1 },
+{ "total": 1234, "live": 1232, "byState": { "pending": 1200, "claimed": 3, "done": 30, "failed": 1 },
   "superseded": 2, "oldestPending": { "id": "auth-token-a1b2", "createdAt": "..." } }
 ~~~
 
 `show <id> --json` reads exactly that one card blob. `stats` keeps its older shape
-(byState, byRole, superseded, oldestPending) and is index-backed too.
+(byState, byRole, superseded, oldestPending) and is index-backed too. `ready` and `next`
+are index-backed as well: dependencies, draft/superseded/fix flags, stage readiness,
+reclaim expiry and queue order come from the index, so a dispatcher on a 100k-task board
+no longer scans every card.
 
 ## How a claim works
 
-1. the task CAS moves pending -> claimed in the task tree (one winner per task);
+1. the task CAS moves pending -> claimed in the task tree (one winner per task). If every
+   CAS retry loses to another writer the claim exits 1 with a contention message and
+   announces nothing; events and presence refs are written only after the card persists;
 2. every scope path is announced on the hive-consensus announcement board; the latest
    announcement wins and a live announcement by another agent is reported as an
    overlap;

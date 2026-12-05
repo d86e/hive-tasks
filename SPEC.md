@@ -49,13 +49,22 @@ Implementation sketch (plumbing, no working tree involved):
 
 A derived index lives next to the tree and is never the source of truth:
 
-    refs/hive/v1/tasks-index    -> blob { v: 1, tasks: <tasks tree sha>, entries: [...] }
+    refs/hive/v1/tasks-index    -> blob { v: 2, tasks: <tasks tree sha>, entries: [...] }
 
-Each entry is [id, state, role, sortTime(ms), createdAt, superseded]. The blob pins the
-task tree sha it describes: a reader that finds it missing or pinned to another tree
-rebuilds it once from the task tree. A board write refreshes it after the task ref moves,
-so a crash between the two updates only costs one rebuild. `list` pagination, `counts`
-and `stats` read this index instead of parsing every card blob.
+Each entry is a fixed-length array
+[id, state, role, sortTime(ms), createdAt, flags, priority, after|null,
+stageState|null, claimedUntil(ms)|null, stageRole|null]. flags packs the superseded (1),
+draft (2) and fix-tag (4) bits; after/stage fields make readiness computable from the
+index alone. The blob pins the task tree sha it describes. A board write refreshes it
+after the task ref moves, so a crash between the two updates only costs one rebuild.
+
+Read commands (`list` pagination, `counts`, `stats`, `ready`, `next`) never write the
+index: a missing, stale or corrupt one is rebuilt in memory for that command, and a
+read-only checkout with no usable index fails with a clear error instead of scanning
+the board or crashing. `hive-tasks reindex` (and every board write) persists a clean
+cache explicitly. Before using a cached index the reader validates the row shape, ids
+unique and present in the pinned tree, and the state/role types; invalid rows are
+discarded and rebuilt rather than trusted.
 
 ## 3. Task blob
 
@@ -354,7 +363,9 @@ see the same order; the claim CAS still gives exactly one winner per task.
                    [--priority N] [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]
     hive-tasks plan [--file plan.json]        # no --file reads the plan from stdin
     hive-tasks list [--json] [--state S] [--role R] [--limit N] [--cursor C]
+                   [--include-superseded]
     hive-tasks counts [--json]
+    hive-tasks reindex [--json]
     hive-tasks ready [--json] [--limit N] [--role R]
     hive-tasks next [--role R] [--json]      # the single best candidate, or null
     hive-tasks show <id> [--json]            # task plus resolved role source
@@ -389,25 +400,44 @@ stage key is derived from the role (a repeated role becomes coder-2, coder-3...)
 FILE` takes a JSON array of stage objects and is the way to set explicit keys, onFail and
 per-stage acceptance in one shot. The two flags are mutually exclusive.
 
-Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
-dependency missing, mode freeze, invalid stage chain, missing --acceptance, draft claim).
+Exit codes: 0 success; 1 internal error (including a contended claim whose CAS retries
+were exhausted, and a read-only checkout with no usable task index); 2 refused (already
+claimed, wrong state, dependency missing, mode freeze, invalid stage chain, missing
+--acceptance, draft claim, non-decimal pagination flags).
 
 `list --json --state S --role R --limit N --cursor C` returns one server-side page:
-`{ items, total, cursor, hasMore }`. Rows are ordered by stateChangedAt descending
-(ties by id ascending); `cursor` is the numeric offset printed by the previous page (a
-cursor at or past the total yields an empty page); --limit must be a positive integer
-(default 50 when only --cursor is passed) and --cursor a non-negative integer. `total`
-is the filtered count, and only the page's card blobs are read. A list without
---limit/--cursor keeps returning the array of all matching tasks.
+`{ items, total, cursor, hasMore, skipped }`. Rows are ordered by stateChangedAt
+descending (ties by id ascending); `cursor` is the numeric offset printed by the previous
+page (a cursor at or past the total yields an empty page); --limit and --cursor only
+accept decimal integers in their documented ranges (`0x10`, `1e1`, `+3`, `2.0`, a padded
+`" 5 "` and `-0` are refused with exit 2). `total` is the filtered live count, and only
+the page's card blobs are read. A list without --limit/--cursor keeps returning the
+array of all matching tasks (superseded included).
 
-`counts --json` returns `{ total, byState, superseded, oldestPending }` from the
+Paginated list hides superseded tasks by default so its `total` equals the corresponding
+`counts.byState` number; `--include-superseded` brings them back (inventory view). If an
+index row id and the card blob id disagree, that row is not silently dropped: the page
+counts it in `skipped`, prints a warning, and `show <id>` refuses the inconsistent card
+with exit 1 and a `reindex` hint.
+
+`counts --json` returns `{ total, live, byState, superseded, oldestPending }` from the
 lightweight index without parsing card blobs; superseded tasks are counted separately and
-do not appear inside byState. `stats` keeps its shape (byState, byRole, superseded,
-oldestPending) and is index-backed too. `show <id> --json` reads exactly one card blob.
+do not appear inside byState or oldestPending. `live` is the non-superseded total, so it
+matches a paginated list total with no state filter. `stats` keeps its shape (byState,
+byRole, superseded, oldestPending) and is index-backed too. `show <id> --json` reads
+exactly one card blob.
+
+`ready` and `next` are index-backed as well: dependency states, draft/superseded/fix
+flags, stage readiness, reclaim expiry and the queue order come from the index rows, and
+only the cards returned to the caller are parsed. `reindex [--json]` rebuilds and persists
+the derived cache explicitly.
 
 claim couples the task with the hive-consensus announcement board, task first:
 
-1. CAS the task from pending to claimed (this is what picks the single winner);
+1. CAS the task from pending to claimed (this is what picks the single winner). The CAS
+   retries a bounded number of times when another writer wins; if every retry loses, the
+   claim exits 1 with a contention message and writes no event, announcement or presence
+   ref — a claim is only announced after the card write is persisted;
 2. announce every scope path (refs/hive/v1/lease/<key>/__key__). The announcement phase
    never fails the claim: the latest announcement wins, and a live announcement by
    another agent is returned as an overlap (in the claim event and in --json) and is

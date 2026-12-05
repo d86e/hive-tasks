@@ -77,7 +77,7 @@ token-tests-ba66                  pending  tester     token tests
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
 | split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的卡替换一张任务；父任务默认标 superseded 并指向第一张新卡，--keep 保留父任务并让新卡以它为前置 |
 | supersede <id> --reason R [--replaced-by ID] | 退休一张任务（不是 done/failed），不再进入 ready、next 和 claim |
-| list [--state S] [--role R] [--json] [--limit N] [--cursor C] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore }`），stateChangedAt 倒序 |
+| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore, skipped }`），stateChangedAt 倒序；默认隐藏 superseded 卡，--include-superseded 返回全量 |
 | show <id> [--json] | 单个任务、它的阶段链、draft/superseded 标记，以及解析到的角色来源 |
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿、非 superseded 任务，按优先级、再按时间排序 |
 | next [--role R] [--json] | 只给最优的那一个 |
@@ -89,7 +89,8 @@ token-tests-ba66                  pending  tester     token tests
 | retry <id> [--stage KEY] | failed 回到 pending（或把链复位到 KEY） |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | 任何状态回到 pending；清 owner、认领、结果与判定，attempt + 1；释放认领时的公告；带阶段的任务复位到 KEY（默认第一阶段） |
 | rm <id> [--force] [--json] | 删除 pending/failed/done 的任务；claimed 的任务默认拒绝（退出码 2），加 --force 会先释放公告再删 |
-| counts [--json] | 各状态计数、superseded 计数和最老 pending 任务，来自轻量索引 |
+| counts [--json] | 各状态存活计数、`live`、superseded 计数和最老 pending 任务，来自轻量索引 |
+| reindex [--json] | 重建并持久化派生任务索引；只读命令永远不写它 |
 | stats [--json] | 按状态和角色计数，外加最老的 pending 任务；superseded 单独计数（同样走索引） |
 
 退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、任务不存在、依赖缺失、
@@ -132,32 +133,40 @@ JSON 里是 `superseded`，文本输出单独一行；它们不计入 byState/by
 
 ~~~bash
 $ hive-tasks list --json --state pending --limit 50 --cursor 0
-{ "items": [ ... ], "total": 1234, "cursor": 50, "hasMore": true }
+{ "items": [ ... ], "total": 1234, "cursor": 50, "hasMore": true, "skipped": 0 }
 $ hive-tasks list --json --state pending --limit 50 --cursor 50   # 下一页
 ~~~
 
 - 行按 `stateChangedAt` 倒序，时间相同按 id 升序，保证翻页顺序稳定；
-- `cursor` 是上一页返回的数字偏移；`--limit` 必须是正整数（只给 `--cursor` 时默认
-  50），`--cursor` 必须是非负整数；
-- `total` 是过滤后的总数，调用方能算出还剩几页；
+- `cursor` 是上一页返回的数字偏移；`--limit`/`--cursor` 只接受文档范围内的十进制
+  整数（`0x10`、`1e1`、`+3`、`2.0`、带空格的 `" 5 "`、`-0` 都会被拒）；
+- `total` 是过滤后的存活总数，调用方能算出还剩几页；
+- 默认隐藏 superseded 卡，因此分页 total 与 `counts` 对得上；
+  `--include-superseded` 返回包含它们的全量视图；
 - 只读取当前页的卡片 blob；过滤、排序和总数来自轻量索引
-  （`refs/hive/v1/tasks-index`），它随每次写板更新，缺失或过期时自动重建一次。
+  （`refs/hive/v1/tasks-index`）。只读命令永不写该索引：缺失/过期/损坏时只为本次
+  命令在内存中重建，`reindex` 才持久化；只读仓库没有可用索引时明确报错，不会全树
+  扫描或崩溃。索引行 id 与卡片 id 不一致时计入 `skipped`（`show` 会拒绝），不再
+  静默丢卡。
 
 不带 `--limit`/`--cursor` 的 `list` 仍返回完整数组。`counts --json` 直接从索引返回
 各状态计数，不解析任何卡片：
 
 ~~~bash
 $ hive-tasks counts --json
-{ "total": 1234, "byState": { "pending": 1200, "claimed": 3, "done": 30, "failed": 1 },
+{ "total": 1234, "live": 1232, "byState": { "pending": 1200, "claimed": 3, "done": 30, "failed": 1 },
   "superseded": 2, "oldestPending": { "id": "auth-token-a1b2", "createdAt": "..." } }
 ~~~
 
 `show <id> --json` 只读取那一张卡的 blob。`stats` 保持原有输出形状
-（byState、byRole、superseded、oldestPending），同样由索引支撑。
+（byState、byRole、superseded、oldestPending），同样由索引支撑。`ready` 和 `next` 也走
+索引：依赖状态、draft/superseded/fix 标记、阶段就绪、认领过期和排队顺序都从索引行
+计算，只解析返回给调用方的卡片，因此 10 万卡仓库上的调度器不再全树扫描。
 
 ## claim 怎么走
 
-1. 任务 CAS 把 pending 推到 claimed（一个任务唯一赢家）；
+1. 任务 CAS 把 pending 推到 claimed（一个任务唯一赢家）。若每次 CAS 重试都被别的写者抢先，
+   claim 会以退出码 1 报 contention 并且不写任何公告；事件和 presence ref 只在卡片落库后写；
 2. scope 里每个路径都公告到 hive-consensus 的公告看板：后来者覆盖公告，别人的存活公告
    作为 overlap 返回；
 3. done、fail、reopen 和 rm --force 释放这次认领自己写的公告（retry 只接受 failed 任务，

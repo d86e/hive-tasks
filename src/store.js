@@ -2,18 +2,32 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { git, gitBuffer, out } from "./git.js";
+import { currentStage, isStaged } from "./stage.js";
+import { order } from "./task.js";
 
 export const TASKS_REF = "refs/hive/v1/tasks";
 /**
- * A lightweight board index next to the task tree: one blob holding
- * [id, state, role, sortTime(ms), createdAt, superseded] per task. It is
- * written with every board write, so list/counts/stats never have to parse
- * every card blob; a reader that finds the index missing or pinned to an older
- * tree rebuilds it once from the task tree (a single `cat-file --batch`).
+ * A lightweight board index next to the task tree: one blob holding a compact
+ * row per task. It is a pure cache: writes refresh it after the task ref moves,
+ * and read commands never write it (a missing/stale index is rebuilt in memory
+ * for that command; `hive-tasks reindex` or the next write persists it).
+ *
+ * Row layout (array, fixed length 11):
+ *   [id, state, role, sortTime(ms), createdAt, flags, priority,
+ *    after|null, stageState|null, claimedUntil(ms)|null, stageRole|null]
+ * flags: 1 = superseded, 2 = draft, 4 = has the "fix" tag.
  */
 export const TASKS_INDEX_REF = "refs/hive/v1/tasks-index";
-export const INDEX_VERSION = 1;
+export const INDEX_VERSION = 2;
 export const DEFAULT_PAGE_LIMIT = 50;
+export const ENTRY_LENGTH = 11;
+export const ROW = Object.freeze({
+  id: 0, state: 1, role: 2, time: 3, createdAt: 4, flags: 5,
+  priority: 6, after: 7, stageState: 8, claimedUntil: 9, stageRole: 10,
+});
+export const FLAG = Object.freeze({ superseded: 1, draft: 2, fix: 4 });
+
+const STATES = new Set(["pending", "claimed", "done", "failed"]);
 
 function readRefSha(repo, ref) {
   const result = git(["rev-parse", "--verify", "--quiet", ref], { cwd: repo.top, allowFail: true });
@@ -22,6 +36,17 @@ function readRefSha(repo, ref) {
 
 export function refSha(repo) {
   return readRefSha(repo, TASKS_REF);
+}
+
+/** True when this checkout can persist refs/objects (used to decide read-only errors). */
+export function repositoryWritable(repo) {
+  try {
+    fs.accessSync(path.join(repo.gitDir, "objects"), fs.constants.W_OK);
+    fs.accessSync(path.join(repo.gitDir, "refs"), fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** [{ id, blobSha }] for one tree, or [] when the tree is missing. */
@@ -42,11 +67,7 @@ function readTree(repo, sha) {
   return entries;
 }
 
-/**
- * Read blobs by object name in one process: [{ spec }] -> string[].
- * A missing object yields null in its slot. Framing follows git's
- * `<oid> <type> <size>\n<payload>\n` (or `<spec> missing\n`).
- */
+/** Read blobs by object name in one process: specs -> string[] (null per missing). */
 function readBlobs(repo, specs) {
   if (specs.length === 0) return [];
   const result = gitBuffer(["cat-file", "--batch"], { cwd: repo.top, input: specs.join("\n") + "\n", allowFail: true });
@@ -72,22 +93,26 @@ function readBlobs(repo, specs) {
   return values;
 }
 
-/** [{ id, value }] from the task tree. An absent ref is an empty board. */
-export function listRaw(repo) {
-  const sha = refSha(repo);
-  if (!sha) return [];
-  const entries = readTree(repo, sha);
-  if (entries.length === 0) return [];
-  const blobs = readBlobs(repo, entries.map((entry) => entry.blobSha));
+/** Full cards for the entries of one tree (used by rebuilds and listRaw). */
+function readTreeTasks(repo, tree) {
+  if (tree.length === 0) return [];
+  const blobs = readBlobs(repo, tree.map((entry) => entry.blobSha));
   const rows = [];
-  for (let index = 0; index < entries.length; index += 1) {
+  for (let index = 0; index < tree.length; index += 1) {
     const text = blobs[index];
     if (text === null) continue;
     let value = null;
     try { value = JSON.parse(text); } catch { value = null; }
-    if (value) rows.push({ id: entries[index].id, value });
+    if (value) rows.push({ id: tree[index].id, value });
   }
   return rows;
+}
+
+/** [{ id, value }] from the task tree. An absent ref is an empty board. */
+export function listRaw(repo) {
+  const sha = refSha(repo);
+  if (!sha) return [];
+  return readTreeTasks(repo, readTree(repo, sha));
 }
 
 /** One card by id: a single blob read, never the whole tree. */
@@ -99,23 +124,21 @@ export function readTask(repo, id) {
   try { return JSON.parse(result.stdout); } catch { return null; }
 }
 
-/** Full cards for a known page of ids, in one batch call. */
-export function readTasksByIds(repo, ids) {
+/** Full cards for a known list of ids, aligned with the input (null per miss). */
+export function readTasksByIdsAligned(repo, ids) {
   if (!Array.isArray(ids) || ids.length === 0) return [];
   const sha = refSha(repo);
-  if (!sha) return [];
+  if (!sha) return ids.map(() => null);
   const blobs = readBlobs(repo, ids.map((id) => sha + ":" + id));
-  const tasks = [];
-  for (const text of blobs) {
-    if (text === null) continue;
-    try {
-      const value = JSON.parse(text);
-      if (value) tasks.push(value);
-    } catch {
-      // A malformed card is skipped, like listRaw does.
-    }
-  }
-  return tasks;
+  return blobs.map((text) => {
+    if (text === null) return null;
+    try { return JSON.parse(text); } catch { return null; }
+  });
+}
+
+/** Full cards for a known list of ids, skipping misses. */
+export function readTasksByIds(repo, ids) {
+  return readTasksByIdsAligned(repo, ids).filter(Boolean);
 }
 
 /** Sort key shared by the index writer and readers: newest lane change first. */
@@ -125,15 +148,54 @@ export function taskSortTime(task) {
   return Number.isFinite(time) ? time : 0;
 }
 
-export function buildIndexEntries(tasks) {
-  return tasks.map((task) => [
-    task.id,
+function flagsOf(task) {
+  let flags = 0;
+  if (task.superseded === true) flags |= FLAG.superseded;
+  if (task.draft === true) flags |= FLAG.draft;
+  if (Array.isArray(task.tags) && task.tags.includes("fix")) flags |= FLAG.fix;
+  return flags;
+}
+
+function stageStateOf(task) {
+  return isStaged(task) && typeof task.stageState === "string" ? task.stageState : null;
+}
+
+function stageRoleOf(task) {
+  if (!isStaged(task)) return null;
+  const stage = currentStage(task);
+  return stage && typeof stage.role === "string" ? stage.role : null;
+}
+
+function claimedUntilOf(task) {
+  if (!task.claimedUntil) return null;
+  const time = Date.parse(task.claimedUntil);
+  return Number.isFinite(time) ? time : null;
+}
+
+function buildEntry(id, task) {
+  return [
+    id,
     task.state,
-    task.role || "",
+    typeof task.role === "string" ? task.role : "",
     taskSortTime(task),
-    task.createdAt || "",
-    task.superseded === true ? 1 : 0,
-  ]);
+    typeof task.createdAt === "string" ? task.createdAt : "",
+    flagsOf(task),
+    Number.isFinite(task.priority) ? task.priority : 0,
+    Array.isArray(task.after) && task.after.length > 0 ? [...task.after] : null,
+    stageStateOf(task),
+    claimedUntilOf(task),
+    stageRoleOf(task),
+  ];
+}
+
+/** Rows for the write path: every task already carries its immutable tree id. */
+export function buildIndexEntries(tasks) {
+  return tasks.map((task) => buildEntry(task.id, task));
+}
+
+/** Rows for a rebuild: the tree entry name wins over the blob's id field. */
+function buildEntriesFromRows(rows) {
+  return rows.map((row) => buildEntry(row.id, row.value));
 }
 
 function readIndexBlob(repo) {
@@ -144,46 +206,100 @@ function readIndexBlob(repo) {
   try { return JSON.parse(result.stdout); } catch { return null; }
 }
 
+/** Delete the derived index (empty board / no tasks ref). */
+function clearIndex(repo) {
+  git(["update-ref", "-d", TASKS_INDEX_REF], { cwd: repo.top, allowFail: true });
+}
+
+/** Write the index blob; returns false when the ref cannot be updated. */
 function writeIndex(repo, tasksSha, entries) {
   const blob = out(["hash-object", "-w", "--stdin"], {
     cwd: repo.top,
     input: JSON.stringify({ v: INDEX_VERSION, tasks: tasksSha, entries }),
   });
-  git(["update-ref", TASKS_INDEX_REF, blob], { cwd: repo.top, allowFail: true });
+  return git(["update-ref", TASKS_INDEX_REF, blob], { cwd: repo.top, allowFail: true }).status === 0;
+}
+
+function validEntry(entry, treeNames) {
+  if (!Array.isArray(entry) || entry.length !== ENTRY_LENGTH) return false;
+  const [id, state, role, time, createdAt, flags, priority, after, stageState, claimedUntil, stageRole] = entry;
+  if (typeof id !== "string" || id === "" || !treeNames.has(id)) return false;
+  if (!STATES.has(state)) return false;
+  if (typeof role !== "string") return false;
+  if (!Number.isFinite(time) || typeof createdAt !== "string") return false;
+  if (!Number.isInteger(flags) || flags < 0 || flags > 7) return false;
+  if (!Number.isFinite(priority)) return false;
+  if (after !== null && (!Array.isArray(after) || after.some((dep) => typeof dep !== "string"))) return false;
+  if (stageState !== null && !STATES.has(stageState)) return false;
+  if (claimedUntil !== null && !Number.isFinite(claimedUntil)) return false;
+  if (stageRole !== null && typeof stageRole !== "string") return false;
+  return true;
+}
+
+/** Validated entries, or null when the cache is corrupt/stale/duplicated. */
+function validateEntries(entries, treeNames) {
+  if (!Array.isArray(entries)) return null;
+  const seen = new Set();
+  for (const entry of entries) {
+    if (!validEntry(entry, treeNames)) return null;
+    if (seen.has(entry[ROW.id])) return null;
+    seen.add(entry[ROW.id]);
+  }
+  return entries;
 }
 
 /**
- * Lightweight rows for the whole board: [{ id, state, role, time, createdAt,
- * superseded }]. Uses the index when it is pinned to the current task tree;
- * otherwise rebuilds and stores the index once.
+ * Index rows for a read-only consumer. Never writes: a missing, stale or corrupt
+ * index is rebuilt in memory for this call (the caller can surface `rebuilt`).
  */
-export function readIndex(repo) {
+export function readIndexForRead(repo) {
   const tasksSha = refSha(repo);
-  if (!tasksSha) return { tasksSha: null, entries: [] };
+  if (!tasksSha) return { tasksSha: null, entries: [], rebuilt: false };
+  const tree = readTree(repo, tasksSha);
+  const treeNames = new Set(tree.map((entry) => entry.id));
   const cached = readIndexBlob(repo);
-  if (cached && cached.v === INDEX_VERSION && cached.tasks === tasksSha && Array.isArray(cached.entries)) {
-    return { tasksSha, entries: cached.entries };
+  if (cached && cached.v === INDEX_VERSION && cached.tasks === tasksSha) {
+    const entries = validateEntries(cached.entries, treeNames);
+    if (entries) return { tasksSha, entries, rebuilt: false };
   }
-  const tasks = listRaw(repo).map((entry) => entry.value);
-  const entries = buildIndexEntries(tasks);
-  writeIndex(repo, tasksSha, entries);
-  return { tasksSha, entries };
+  const rows = readTreeTasks(repo, tree);
+  return { tasksSha, entries: buildEntriesFromRows(rows), rebuilt: true };
+}
+
+/**
+ * Explicit rebuild of the derived index (the `reindex` command). Writes the
+ * index ref only; the task tree and the working tree are untouched.
+ */
+export function reindex(repo) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const tasksSha = refSha(repo);
+    if (!tasksSha) {
+      clearIndex(repo);
+      return { ok: true, tasks: null, entries: 0 };
+    }
+    const tree = readTree(repo, tasksSha);
+    const entries = buildEntriesFromRows(readTreeTasks(repo, tree));
+    if (!writeIndex(repo, tasksSha, entries)) continue;
+    if (refSha(repo) === tasksSha) return { ok: true, tasks: tasksSha, entries: entries.length };
+  }
+  return { ok: false, tasks: null, entries: 0 };
 }
 
 /** Newest stateChangedAt first; ids break ties so paging is deterministic. */
 export function compareIndexRows(left, right) {
-  if (left[3] !== right[3]) return right[3] - left[3];
-  return String(left[0]).localeCompare(String(right[0]));
+  if (left[ROW.time] !== right[ROW.time]) return right[ROW.time] - left[ROW.time];
+  return String(left[ROW.id]).localeCompare(String(right[ROW.id]));
 }
 
 /**
  * Pure page computation over index rows: filter, sort newest-first, cut one
- * page. Exported so the 100k-scale behaviour can be tested without git.
+ * page. Superseded rows are hidden by default so page totals match counts.
  */
-export function paginateIndexEntries(entries, { state = null, role = null, limit = DEFAULT_PAGE_LIMIT, cursor = 0 } = {}) {
+export function paginateIndexEntries(entries, { state = null, role = null, limit = DEFAULT_PAGE_LIMIT, cursor = 0, includeSuperseded = false } = {}) {
   let rows = entries;
-  if (state) rows = rows.filter((entry) => entry[1] === state);
-  if (role) rows = rows.filter((entry) => entry[2] === role);
+  if (!includeSuperseded) rows = rows.filter((entry) => (entry[ROW.flags] & FLAG.superseded) === 0);
+  if (state) rows = rows.filter((entry) => entry[ROW.state] === state);
+  if (role) rows = rows.filter((entry) => entry[ROW.role] === role);
   rows = rows.slice().sort(compareIndexRows);
   const total = rows.length;
   const start = Math.min(Math.max(0, cursor), total);
@@ -192,45 +308,75 @@ export function paginateIndexEntries(entries, { state = null, role = null, limit
   return { page, total, cursor: next, hasMore: next < total };
 }
 
-/**
- * One server-side page of tasks, newest stateChangedAt first. Only the page's
- * cards are read from git; filtering, ordering and the total come from the
- * lightweight index.
- */
-export function readTaskPage(repo, options = {}) {
-  const { entries } = readIndex(repo);
+/** Page payload with cards; index/card id mismatches are counted as skipped. */
+export function pageFromEntries(repo, entries, options) {
   const page = paginateIndexEntries(entries, options);
-  const tasks = readTasksByIds(repo, page.page.map((entry) => entry[0]));
-  const byId = new Map(tasks.map((task) => [task.id, task]));
-  const items = page.page.map((entry) => byId.get(entry[0])).filter(Boolean);
-  return { items, total: page.total, cursor: page.cursor, hasMore: page.hasMore };
+  const ids = page.page.map((entry) => entry[ROW.id]);
+  const cards = readTasksByIdsAligned(repo, ids);
+  const items = [];
+  let skipped = 0;
+  for (let index = 0; index < ids.length; index += 1) {
+    const card = cards[index];
+    if (!card || card.id !== ids[index]) { skipped += 1; continue; }
+    items.push(card);
+  }
+  return { items, total: page.total, cursor: page.cursor, hasMore: page.hasMore, skipped };
 }
 
 /**
- * Pure counts over index rows: per-state and per-role counts, the superseded
- * count and the oldest pending task. Superseded tasks keep their lane but are
- * counted separately, never inside byState/byRole. Exported for the 100k mock.
+ * Ready rows computed from the index only: dependencies, draft/superseded/fix
+ * flags, stage readiness and the reclaim rule, then the queue order.
+ */
+export function readyEntries(entries, { modeFree = true, now = Date.now() } = {}) {
+  const stateById = new Map(entries.map((entry) => [entry[ROW.id], entry[ROW.state]]));
+  const rows = [];
+  for (const entry of entries) {
+    const flags = entry[ROW.flags];
+    if ((flags & (FLAG.superseded | FLAG.draft)) !== 0) continue;
+    const state = entry[ROW.state];
+    const claimedUntil = entry[ROW.claimedUntil];
+    const reclaimable = state === "claimed" && claimedUntil !== null && claimedUntil <= now;
+    if (state !== "pending" && !reclaimable) continue;
+    const after = entry[ROW.after];
+    if (after && after.some((dep) => stateById.get(dep) !== "done")) continue;
+    const stageState = entry[ROW.stageState];
+    if (stageState !== null && !(stageState === "pending" || (stageState === "claimed" && reclaimable))) continue;
+    if (!modeFree && (flags & FLAG.fix) === 0) continue;
+    rows.push({
+      id: entry[ROW.id],
+      role: entry[ROW.stageRole] ?? entry[ROW.role],
+      priority: entry[ROW.priority],
+      createdAt: entry[ROW.createdAt],
+    });
+  }
+  rows.sort((left, right) => order({ priority: left.priority, createdAt: left.createdAt }, { priority: right.priority, createdAt: right.createdAt }));
+  return rows;
+}
+
+/**
+ * Counts over index rows. Superseded tasks are counted separately and never
+ * inside byState/byRole; `live` is the non-superseded total so a paginated
+ * list (which hides superseded rows too) has a matching total.
  */
 export function summarizeEntries(entries) {
   const byState = {};
   const byRole = {};
   let superseded = 0;
   let oldest = null;
-  for (const [id, state, role, , createdAt, isSuperseded] of entries) {
-    if (isSuperseded) { superseded += 1; continue; }
-    byState[state] = (byState[state] || 0) + 1;
-    byRole[role] = (byRole[role] || 0) + 1;
-    if (state === "pending" && (oldest === null || String(createdAt) < String(oldest.createdAt))) {
-      oldest = { id, createdAt: String(createdAt) };
+  for (const entry of entries) {
+    if ((entry[ROW.flags] & FLAG.superseded) !== 0) { superseded += 1; continue; }
+    byState[entry[ROW.state]] = (byState[entry[ROW.state]] || 0) + 1;
+    byRole[entry[ROW.role]] = (byRole[entry[ROW.role]] || 0) + 1;
+    if (entry[ROW.state] === "pending" && (oldest === null || String(entry[ROW.createdAt]) < String(oldest.createdAt))) {
+      oldest = { id: entry[ROW.id], createdAt: String(entry[ROW.createdAt]) };
     }
   }
-  return { total: entries.length, byState, byRole, superseded, oldestPending: oldest };
+  return { total: entries.length, live: entries.length - superseded, byState, byRole, superseded, oldestPending: oldest };
 }
 
-/** Counts for the whole board from the lightweight index. */
+/** Whole-board summary (index-backed, read-only). */
 export function summarizeIndex(repo) {
-  const { entries } = readIndex(repo);
-  return summarizeEntries(entries);
+  return summarizeEntries(readIndexForRead(repo).entries);
 }
 
 function hashBlob(repo, value) {
@@ -239,8 +385,9 @@ function hashBlob(repo, value) {
 
 /**
  * Replace the whole board with the given tasks, compare-and-swap on the ref.
- * The lightweight index is written after the task ref moves. Returns false when
- * the ref moved underneath us (caller retries).
+ * The lightweight index is refreshed after the task ref moves (cache only; a
+ * failure to write it never fails the task write). Returns false when the ref
+ * moved underneath us (caller retries).
  */
 function write(repo, tasks, expectedSha) {
   const indexFile = path.join(repo.stateDir, "index-tasks-" + process.pid + "-" + crypto.randomBytes(4).toString("hex"));
@@ -281,4 +428,11 @@ export function mutate(repo, fn) {
     if (write(repo, next, expected)) return { ok: true, tasks: next, attempt };
   }
   return { ok: false, tasks: [] };
+}
+
+/**
+ * Backwards-compatible page reader (read-only; rebuilds in memory when needed).
+ */
+export function readTaskPage(repo, options = {}) {
+  return pageFromEntries(repo, readIndexForRead(repo).entries, options);
 }

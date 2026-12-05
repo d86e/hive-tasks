@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-06
+
+### Fixed
+
+- `claim` no longer reports success when the task-board CAS exhausts its retries: a
+  contended claim exits non-zero with a contention message and writes no `task_claim`
+  event, announcement or presence ref. Previously the card stayed pending while the
+  command exited 0 and advertised a claim that was never persisted.
+- Read-only commands (`list` pagination, `counts`, `stats`, `ready`, `next`) never write
+  `refs/hive/v1/tasks-index`: a missing/stale/corrupt index is rebuilt in memory for that
+  command. A read-only checkout with no usable index now fails with a clear error instead
+  of scanning the whole board or crashing on a failed `hash-object`.
+- The index is validated before use (row shape and types, duplicate ids, ids present in
+  the pinned tree); corrupt rows are rebuilt once in memory rather than trusted, and
+  `reindex` persists a clean cache.
+- A page whose index row id differs from the card blob id is no longer silently dropped:
+  the page reports `skipped`, prints a warning, and `show` refuses the inconsistent card.
+- `counts` and the paginated `list` share the superseded rule: the page hides superseded
+  cards by default (`--include-superseded` returns the inventory view) and `counts` adds
+  `live`, so `list` totals match `counts` without a second scan.
+
+### Added
+
+- `hive-tasks reindex [--json]`: explicit rebuild/persist of the derived task index.
+- `ready` and `next` are index-backed: dependency states, draft/superseded/fix flags,
+  stage readiness, reclaim expiry and queue order are computed from the compact rows;
+  only the returned cards are parsed, so a dispatcher on a 100k-task board no longer
+  scans the whole tree (measured `ready --limit 5` well under the old 12s full scan).
+- Strict pagination flags: `--limit` and `--cursor` only accept non-negative decimal
+  integers (`0x10`, `1e1`, `+3`, `2.0`, `" 5 "`, `-0` are refused with exit 2).
+- Index format v2 with priority, flags, after ids, stage state/role and claim expiry;
+  an old v1 index rebuilds automatically in memory.
+
+### Tests
+
+- Added `test/concurrency.test.mjs` (12 concurrent claims on 20 cards, 30 on 60 cards):
+  every exit-0 claim must be persisted, failures must be explicit, and a failed claim
+  must write no event or presence ref.
+- `test/pagination.test.mjs` was rewritten for the read-only index, validation, skipped
+  rows, `reindex`, strict flags and the 100k `ready --limit`/page/counts budget.
 ## [1.10.0] - 2026-12-06
 
 ### Added

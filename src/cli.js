@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
-import { DEFAULT_PAGE_LIMIT, listRaw, mutate, readTask, readTaskPage, summarizeIndex } from "./store.js";
+import { DEFAULT_PAGE_LIMIT, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
 import { create, isDraft, isReady, isReclaimable, isSuperseded, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
@@ -42,8 +42,13 @@ const USAGE = [
   "  hive-tasks supersede <id> --reason R [--replaced-by ID]",
   "                                                   retire a task without done/failed; never dispatched",
   "  hive-tasks list [--json] [--state S] [--role R] [--limit N] [--cursor C]",
-  "                                                   a page of tasks newest stateChangedAt first",
-  "  hive-tasks counts [--json]                       per-state counts + the oldest pending task",
+  "                    [--include-superseded]         a page of live tasks newest stateChangedAt",
+  "                                                   first (superseded cards are hidden): the",
+  "                                                   page total matches counts byState",
+  "  hive-tasks counts [--json]                       live per-state counts + the oldest pending task",
+  "  hive-tasks reindex [--json]                      rebuild the derived task index; read commands",
+  "                                                   never write it (a missing/stale index is",
+  "                                                   served from the task tree for that command)",
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
@@ -83,7 +88,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, cursor: null, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -113,8 +118,15 @@ function parse(argv) {
     else if (arg === "--sha") out.sha = value(argv, i++, arg);
     else if (arg === "--state") out.state = value(argv, i++, arg);
     else if (arg === "--role") out.role = value(argv, i++, arg);
-    else if (arg === "--limit") out.limit = Number(value(argv, i++, arg));
-    else if (arg === "--cursor") out.cursor = Number(value(argv, i++, arg));
+    else if (arg === "--limit") {
+      const raw = value(argv, i++, arg);
+      out.limitToken = raw;
+      out.limit = Number(raw);
+    } else if (arg === "--cursor") {
+      const raw = value(argv, i++, arg);
+      out.cursorToken = raw;
+      out.cursor = Number(raw);
+    } else if (arg === "--include-superseded") out.includeSuperseded = true;
     else if (arg === "--title") out.title = value(argv, i++, arg);
     else if (arg === "--goal") out.goal = value(argv, i++, arg);
     else if (arg === "--priority") out.priority = Number(value(argv, i++, arg));
@@ -359,12 +371,41 @@ function stageTarget(options) {
   return options.stageArgs.length ? options.stageArgs[options.stageArgs.length - 1] : null;
 }
 
-function readyList(repo, tasks, { role } = {}) {
-  const free = readMode(repo) === "free";
-  const map = byId(tasks);
-  return tasks
-    .filter((task) => matchesRole(task, role) && isReady(task, map, { modeFree: free }))
-    .sort(order);
+/**
+ * Index rows for a read-only command. Never writes: a missing, stale or corrupt
+ * index is rebuilt in memory for this call. A read-only checkout gets a clear
+ * error instead of a silent failure or a crash.
+ */
+function readableIndex(repo) {
+  const index = readIndexForRead(repo);
+  if (!index.rebuilt) return index.entries;
+  if (!repositoryWritable(repo)) {
+    fail("task index is missing or stale and this repository is read-only; run hive-tasks reindex from a writable checkout");
+  }
+  process.stderr.write("hive-tasks: task index missing or stale; served from the task tree for this command (run hive-tasks reindex to persist it)\n");
+  return index.entries;
+}
+
+function printListLine(task) {
+  const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
+  process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
+}
+
+function warnSkipped(skipped) {
+  process.stderr.write("hive-tasks: " + skipped + " card(s) were skipped: the index row id and the card id differ (run hive-tasks reindex after repairing the card)\n");
+}
+
+/** Fetch the cards for index rows, aligned; row/card id mismatches are counted. */
+function alignedCards(repo, rows) {
+  const cards = readTasksByIdsAligned(repo, rows.map((row) => row.id));
+  const good = [];
+  let skipped = 0;
+  for (let index = 0; index < rows.length; index += 1) {
+    const card = cards[index];
+    if (!card || card.id !== rows[index].id) { skipped += 1; continue; }
+    good.push(card);
+  }
+  return { cards: good, skipped };
 }
 
 /**
@@ -450,6 +491,16 @@ function run(argv) {
     if (!current.includes(marker)) fs.writeFileSync(file, current.replace(/\s*$/, "") + (current ? "\n\n" : "") + snippet);
     process.stdout.write("initialised " + path.relative(repo.top, repo.stateDir) + "\n");
     return;
+  }
+
+  if (command === "reindex") {
+    // The index is a cache: every write refreshes it, and this command heals a
+    // missing/stale/corrupt one explicitly. Read commands never write it.
+    const result = reindex(repo);
+    if (!result.ok) fail("could not rebuild the task index (read-only refs/objects or too much contention); reindex needs a writable checkout", 1);
+    if (options.json) return process.stdout.write(JSON.stringify({ tasks: result.tasks, entries: result.entries }, null, 2) + "\n");
+    if (result.tasks === null) return process.stdout.write("reindexed: empty board, index removed\n");
+    return process.stdout.write("reindexed " + result.entries + " task(s) into refs/hive/v1/tasks-index\n");
   }
 
   if (command === "plan") {
@@ -818,58 +869,79 @@ function run(argv) {
     return printTask(task, options.json);
   }
 
-  if (command === "list" || command === "ready") {
+  if (command === "list") {
     // Paginated list: the index filters/orders/counts, and only the page's
     // cards are parsed, so a page costs the same on a 10-task board and a
-    // 100k-task board.
-    if (command === "list" && (options.limit !== null || options.cursor !== null)) {
-      const limit = options.limit === null ? DEFAULT_PAGE_LIMIT : options.limit;
-      if (!Number.isInteger(limit) || limit <= 0) fail("list: --limit must be a positive integer", 2);
-      const cursor = options.cursor === null ? 0 : options.cursor;
-      if (!Number.isInteger(cursor) || cursor < 0) fail("list: --cursor must be a non-negative integer", 2);
-      const page = readTaskPage(repo, { state: options.state, role: options.role, limit, cursor });
+    // 100k-task board. Read-only: a missing/stale index is rebuilt in memory
+    // for this command, never persisted.
+    if (options.limitToken !== null || options.cursorToken !== null) {
+      let limit = DEFAULT_PAGE_LIMIT;
+      if (options.limitToken !== null) {
+        if (!/^\d+$/.test(options.limitToken)) fail("list: --limit must be a positive integer", 2);
+        limit = Number(options.limitToken);
+        if (!Number.isSafeInteger(limit) || limit <= 0) fail("list: --limit must be a positive integer", 2);
+      }
+      let cursor = 0;
+      if (options.cursorToken !== null) {
+        if (!/^\d+$/.test(options.cursorToken)) fail("list: --cursor must be a non-negative integer", 2);
+        cursor = Number(options.cursorToken);
+        if (!Number.isSafeInteger(cursor)) fail("list: --cursor must be a non-negative integer", 2);
+      }
+      const page = pageFromEntries(repo, readableIndex(repo), {
+        state: options.state,
+        role: options.role,
+        limit,
+        cursor,
+        includeSuperseded: options.includeSuperseded,
+      });
+      if (page.skipped > 0) warnSkipped(page.skipped);
       if (options.json) {
         const payload = {
           items: page.items.map((task) => viewTask(task)),
           total: page.total,
           cursor: page.cursor,
           hasMore: page.hasMore,
+          skipped: page.skipped,
         };
         return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
       }
       if (page.items.length === 0) return process.stdout.write("No tasks.\n");
-      for (const task of page.items) {
-        const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
-        process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
-      }
-      process.stdout.write("\n" + page.items.length + " of " + page.total + " tasks" + (page.hasMore ? "; next cursor: " + page.cursor : "") + "\n");
+      for (const task of page.items) printListLine(task);
+      process.stdout.write("\n" + page.items.length + " of " + page.total + " tasks" + (page.hasMore ? "; next cursor: " + page.cursor : "") + (page.skipped > 0 ? "; skipped " + page.skipped : "") + "\n");
       return;
     }
     const tasks = board(repo);
-    const selected = command === "ready"
-      ? readyList(repo, tasks, { role: options.role })
-      : tasks
-          .filter((task) => (!options.state || task.state === options.state) && matchesRole(task, options.role))
-          .sort(order);
+    const selected = tasks
+      .filter((task) => (!options.state || task.state === options.state) && matchesRole(task, options.role))
+      .sort(order);
     const limited = options.limit ? selected.slice(0, options.limit) : selected;
+    if (options.json) return process.stdout.write(JSON.stringify(limited.map((task) => viewTask(task)), null, 2) + "\n");
+    if (limited.length === 0) return process.stdout.write("No tasks.\n");
+    for (const task of limited) printListLine(task);
+    return;
+  }
+
+  if (command === "ready") {
+    // Ready is index-backed: dependencies, flags, stage readiness and the queue
+    // order come from the compact rows; only the returned cards are parsed.
+    let rows = readyEntries(readableIndex(repo), { modeFree: readMode(repo) === "free" });
+    if (options.role) rows = rows.filter((row) => row.role === options.role);
+    const limited = options.limit ? rows.slice(0, options.limit) : rows;
+    const { cards, skipped } = alignedCards(repo, limited);
+    if (skipped > 0) warnSkipped(skipped);
     if (options.json) {
-      const rows = limited.map((task) => {
-        const view = viewTask(task);
-        return command === "ready" ? { ...view, readyRole: stageRole(task) } : view;
-      });
-      return process.stdout.write(JSON.stringify(rows, null, 2) + "\n");
+      return process.stdout.write(JSON.stringify(cards.map((task) => ({ ...viewTask(task), readyRole: stageRole(task) })), null, 2) + "\n");
     }
-    if (limited.length === 0) return process.stdout.write(command === "ready" ? "Nothing ready.\n" : "No tasks.\n");
-    for (const task of limited) {
-      const tags = (task.draft ? "  [draft]" : "") + (task.superseded ? "  [superseded]" : "");
-      process.stdout.write(task.id.padEnd(34) + task.state.padEnd(9) + stageRole(task).padEnd(11) + task.title + tags + "\n");
-    }
+    if (cards.length === 0) return process.stdout.write("Nothing ready.\n");
+    for (const task of cards) printListLine(task);
     return;
   }
 
   if (command === "counts") {
-    const summary = summarizeIndex(repo);
-    const payload = { total: summary.total, byState: summary.byState, superseded: summary.superseded, oldestPending: summary.oldestPending };
+    // Same cache as the paginated list: byState hides superseded cards and
+    // counts.live matches the paginated list total (which hides them too).
+    const summary = summarizeEntries(readableIndex(repo));
+    const payload = { total: summary.total, live: summary.live, byState: summary.byState, superseded: summary.superseded, oldestPending: summary.oldestPending };
     if (options.json) return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
     process.stdout.write("cards: " + summary.total + "\n");
     for (const [state, count] of Object.entries(summary.byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
@@ -879,12 +951,16 @@ function run(argv) {
   }
 
   if (command === "next") {
-    const [first] = readyList(repo, board(repo), { role: options.role });
-    if (!first) {
+    const rows = readyEntries(readableIndex(repo), { modeFree: readMode(repo) === "free" })
+      .filter((row) => !options.role || row.role === options.role);
+    if (rows.length === 0) {
       if (options.json) process.stdout.write("null\n");
       else process.stdout.write("Nothing ready.\n");
       return;
     }
+    const { cards } = alignedCards(repo, rows.slice(0, 1));
+    const [first] = cards;
+    if (!first) fail("task index and task tree disagree for the next ready card; run hive-tasks reindex", 1);
     return printTask(first, options.json, { readyRole: stageRole(first) });
   }
 
@@ -893,6 +969,7 @@ function run(argv) {
     if (!id) fail("show needs a task id", 2);
     const task = readTask(repo, id);
     if (!task) fail("no such task: " + id, 2);
+    if (task.id !== id) fail("task " + id + " is inconsistent: tree entry " + id + " holds a card with id " + task.id + "; run hive-tasks reindex after repairing the card", 1);
     const active = stageRole(task);
     const resolved = resolveRole(repo, active, isStaged(task) ? task.stage : {});
     const lines = ["role-source: " + resolved.source + " (adapter " + resolved.adapter + ", model " + (resolved.model || "-") + ")"];
@@ -918,11 +995,13 @@ function run(argv) {
     if (isStaged(preview) && preview.stageState !== "pending" && !(preview.stageState === "claimed" && reclaim)) {
       fail("task " + id + " stage " + preview.stage + " is " + preview.stageState, 2);
     }
-    if (!isReady(preview, byId(board(repo)), { modeFree: true })) fail("task " + id + " is not ready (dependencies or mode)", 2);
+    // Readiness comes from the index rows, not from parsing every card blob.
+    const readyIds = new Set(readyEntries(readableIndex(repo), { modeFree: true }).map((row) => row.id));
+    if (!readyIds.has(id)) fail("task " + id + " is not ready (dependencies or mode)", 2);
 
     let claimed = null;
     try {
-      mutate(repo, (tasks) => {
+      const result = mutate(repo, (tasks) => {
         const map = byId(tasks);
         const task = map.get(id);
         if (!task) throw new Error("no such task: " + id);
@@ -941,14 +1020,18 @@ function run(argv) {
           claimedUntil: new Date(Date.now() + ttlMs).toISOString(),
           ...stageStatePatch(task, "claimed"),
         };
-        claimed = transition(task, "claimed", patch);
-        return tasks.map((entry) => (entry.id === id ? claimed : entry));
+        const next = transition(task, "claimed", patch);
+        return tasks.map((entry) => (entry.id === id ? next : entry));
       });
+      // A failed CAS (8 retries exhausted) must fail loudly: an event, an
+      // announcement or a presence ref for an unpersisted claim is a ghost.
+      if (!result.ok) fail("could not claim " + id + " (task board write contention; retry)", 1);
+      claimed = result.tasks.find((task) => task.id === id) || null;
     } catch (error) {
       fail(error.message, 2);
     }
 
-    if (!claimed) fail("could not claim " + id, 2);
+    if (!claimed) fail("could not claim " + id + " (the board was written but the card is missing)", 1);
 
     // Announcements are information, never a gate: the card claim already
     // succeeded, and a live announcement by someone else is reported as an
@@ -1096,10 +1179,13 @@ function run(argv) {
   }
 
   if (command === "stats") {
-    // Same shape as before, but from the lightweight index: no card blobs are
-    // parsed for a board-wide summary.
-    const summary = summarizeIndex(repo);
-    if (options.json) return process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+    // Same output shape as before, but from the lightweight index: no card
+    // blobs are parsed for a board-wide summary.
+    const summary = summarizeEntries(readableIndex(repo));
+    if (options.json) {
+      const payload = { total: summary.total, byState: summary.byState, byRole: summary.byRole, superseded: summary.superseded, oldestPending: summary.oldestPending };
+      return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+    }
     process.stdout.write("cards: " + summary.total + "\n");
     for (const [state, count] of Object.entries(summary.byState)) process.stdout.write("  " + state.padEnd(8) + count + "\n");
     if (summary.superseded > 0) process.stdout.write("  " + "superseded".padEnd(8) + summary.superseded + "\n");
