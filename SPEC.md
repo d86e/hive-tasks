@@ -47,6 +47,16 @@ Implementation sketch (plumbing, no working tree involved):
     GIT_INDEX_FILE=tmp git write-tree                        # new tree
     git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 
+A derived index lives next to the tree and is never the source of truth:
+
+    refs/hive/v1/tasks-index    -> blob { v: 1, tasks: <tasks tree sha>, entries: [...] }
+
+Each entry is [id, state, role, sortTime(ms), createdAt, superseded]. The blob pins the
+task tree sha it describes: a reader that finds it missing or pinned to another tree
+rebuilds it once from the task tree. A board write refreshes it after the task ref moves,
+so a crash between the two updates only costs one rebuild. `list` pagination, `counts`
+and `stats` read this index instead of parsing every card blob.
+
 ## 3. Task blob
 
 ```json
@@ -343,7 +353,8 @@ see the same order; the claim CAS still gives exactly one winner per task.
                    [--after ID]... [--goal G] [--review-of ID] [--tag T]...
                    [--priority N] [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]
     hive-tasks plan [--file plan.json]        # no --file reads the plan from stdin
-    hive-tasks list [--json] [--state S] [--role R]
+    hive-tasks list [--json] [--state S] [--role R] [--limit N] [--cursor C]
+    hive-tasks counts [--json]
     hive-tasks ready [--json] [--limit N] [--role R]
     hive-tasks next [--role R] [--json]      # the single best candidate, or null
     hive-tasks show <id> [--json]            # task plus resolved role source
@@ -380,6 +391,19 @@ per-stage acceptance in one shot. The two flags are mutually exclusive.
 
 Exit codes: 0 success; 1 internal error; 2 refused (already claimed, wrong state,
 dependency missing, mode freeze, invalid stage chain, missing --acceptance, draft claim).
+
+`list --json --state S --role R --limit N --cursor C` returns one server-side page:
+`{ items, total, cursor, hasMore }`. Rows are ordered by stateChangedAt descending
+(ties by id ascending); `cursor` is the numeric offset printed by the previous page (a
+cursor at or past the total yields an empty page); --limit must be a positive integer
+(default 50 when only --cursor is passed) and --cursor a non-negative integer. `total`
+is the filtered count, and only the page's card blobs are read. A list without
+--limit/--cursor keeps returning the array of all matching tasks.
+
+`counts --json` returns `{ total, byState, superseded, oldestPending }` from the
+lightweight index without parsing card blobs; superseded tasks are counted separately and
+do not appear inside byState. `stats` keeps its shape (byState, byRole, superseded,
+oldestPending) and is index-backed too. `show <id> --json` reads exactly one card blob.
 
 claim couples the task with the hive-consensus announcement board, task first:
 

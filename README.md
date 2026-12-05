@@ -78,7 +78,7 @@ token-tests-ba66                  pending  tester     token tests
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
 | split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer cards; the parent is marked superseded unless --keep keeps it and gates the cards on it |
 | supersede <id> --reason R [--replaced-by ID] | retire a task without done/failed; it leaves ready, next and claim |
-| list [--state S] [--role R] [--json] | every task, drafts and superseded ones included |
+| list [--state S] [--role R] [--json] [--limit N] [--cursor C] | every task, or one server-side page (`{ items, total, cursor, hasMore }`) newest stateChangedAt first |
 | show <id> [--json] | one task, its stage chain, the draft and superseded flags, and the resolved role source |
 | ready [--limit N] [--role R] [--json] | pending, non-draft, non-superseded tasks whose dependencies are done, ordered by priority then age |
 | next [--role R] [--json] | the single best candidate |
@@ -90,7 +90,8 @@ token-tests-ba66                  pending  tester     token tests
 | retry <id> [--stage KEY] | failed back to pending (or reset a chain to KEY) |
 | reopen <id> [--reason R] [--agent A] [--stage KEY] | every state back to pending; clears owner, claim, result and verdict, attempt + 1; releases the claim's announcements; a staged task resets to KEY (default the first stage) |
 | rm <id> [--force] [--json] | delete a pending/failed/done task; a claimed task is refused (exit 2) unless --force, which releases its announcements first |
-| stats [--json] | counts by state and role, plus the oldest pending task |
+| counts [--json] | per-state counts, the superseded count and the oldest pending task, from the lightweight index |
+| stats [--json] | counts by state and role, plus the oldest pending task (index-backed) |
 
 Exit codes: 0 success, 1 internal error, 2 refused (already claimed, wrong state, unknown
 task, dependency missing, mode freeze, invalid stage chain, missing --acceptance, draft
@@ -130,6 +131,39 @@ hive-tasks stats --json
 Counts by state and role, plus the oldest pending task. Superseded tasks keep their
 lane but are counted separately: `superseded` in the JSON and its own line in the text
 output; they are not part of byState/byRole or the oldest pending task.
+
+## Pagination and counts
+
+Large boards are served a page at a time. `--limit` and/or `--cursor` switch
+`list` into server-side pagination:
+
+~~~bash
+$ hive-tasks list --json --state pending --limit 50 --cursor 0
+{ "items": [ ... ], "total": 1234, "cursor": 50, "hasMore": true }
+$ hive-tasks list --json --state pending --limit 50 --cursor 50   # next page
+~~~
+
+- rows are ordered by `stateChangedAt` descending, ties broken by id so a walk is
+  deterministic;
+- `cursor` is the numeric offset printed by the previous page; `--limit` must be a
+  positive integer (default 50 when only `--cursor` is given), `--cursor` a
+  non-negative integer;
+- `total` is the filtered count, so the caller knows how many pages remain;
+- only the page's cards are read from git; filtering, ordering and the total come from
+  a lightweight index (`refs/hive/v1/tasks-index`), which is written with every board
+  write and rebuilt once when missing or stale.
+
+A `list` without `--limit`/`--cursor` keeps returning the full array. `counts --json`
+returns the per-state numbers from that index without parsing any card:
+
+~~~bash
+$ hive-tasks counts --json
+{ "total": 1234, "byState": { "pending": 1200, "claimed": 3, "done": 30, "failed": 1 },
+  "superseded": 2, "oldestPending": { "id": "auth-token-a1b2", "createdAt": "..." } }
+~~~
+
+`show <id> --json` reads exactly that one card blob. `stats` keeps its older shape
+(byState, byRole, superseded, oldestPending) and is index-backed too.
 
 ## How a claim works
 

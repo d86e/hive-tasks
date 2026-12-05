@@ -11,6 +11,22 @@ All notable changes to this project are documented here. The format follows
 - `HIVE_EVENT_ACTOR` decouples event `actor` from the task owner/claim identity; the
   runner sets it to `worker:<role>` for worker CLI calls while the claim owner stays
   the runner identity.
+- `list --json --state S --role R --limit N --cursor C` returns one server-side page,
+  `{ items, total, cursor, hasMore }`, ordered by stateChangedAt descending (ties by
+  id); only the page's card blobs are read and cursor is the numeric offset returned
+  by the previous page.
+- `counts --json` returns `{ total, byState, superseded, oldestPending }` from a
+  lightweight index; `stats` is index-backed too and keeps its shape.
+- `show <id> --json` reads exactly one card blob.
+- Derived `refs/hive/v1/tasks-index` cache, refreshed after every board write and
+  rebuilt once when missing or stale.
+
+### Tests
+
+- 68 node:test scenarios: the 62 from 1.9.0 unchanged, plus six in
+  test/pagination.test.mjs covering page walking against the filtered full list,
+  boundaries, counts versus stats, index rebuild after a missing/stale index, pages and
+  counts being index-only while show reads one blob, and a 100k-entry mock index.
 
 ### Changed
 
