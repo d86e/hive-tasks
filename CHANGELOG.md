@@ -38,6 +38,10 @@ All notable changes to this project are documented here. The format follows
   "never starts a process" claim and the generated id length). No behaviour or protocol
   change.
 
+### Published
+
+- npm: `hive-tasks@1.10.0` on 2026-12-06.
+
 ## [1.9.0] - 2026-12-04
 
 ### Added
