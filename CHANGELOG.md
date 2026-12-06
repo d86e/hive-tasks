@@ -24,6 +24,10 @@ All notable changes to this project are documented here. The format follows
   temp dir, a throwing write still cleans up (and the board stays readable), and the
   startup sweep removes stale dead-pid files while keeping live/fresh ones.
 
+### Published
+
+- npm: `hive-tasks@1.11.1` on 2026-12-06.
+
 ## [1.11.0] - 2026-12-06
 
 ### Fixed
