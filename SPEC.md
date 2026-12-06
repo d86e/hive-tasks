@@ -47,6 +47,15 @@ Implementation sketch (plumbing, no working tree involved):
     GIT_INDEX_FILE=tmp git write-tree                        # new tree
     git update-ref refs/hive/v1/tasks <new-tree> <old-tree>
 
+`tmp` is a unique file under `os.tmpdir()` (`hive-tasks-index-<pid>-<random>`), never a
+path inside the repository: binary Git index files must not leak into `.hive/` when a
+writer is killed. The file is removed in a `finally` block on success and on every
+thrown error, and a normal exit also sweeps it. At command startup the CLI removes stale
+temp index files — older than ten minutes and whose embedded pid is no longer alive —
+scanning both the repository state dir (legacy `index-tasks-*` names from 1.11.0 and
+earlier) and `os.tmpdir()` (current names). Fresh files and files owned by a live pid
+are kept.
+
 A derived index lives next to the tree and is never the source of truth:
 
     refs/hive/v1/tasks-index    -> blob { v: 2, tasks: <tasks tree sha>, entries: [...] }

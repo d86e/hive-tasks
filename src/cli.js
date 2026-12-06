@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
-import { DEFAULT_PAGE_LIMIT, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
+import { DEFAULT_PAGE_LIMIT, cleanupStaleTempIndexes, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
 import { create, isDraft, isReady, isReclaimable, isSuperseded, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
@@ -481,6 +481,8 @@ function run(argv) {
   if (command === "-V" || command === "--version" || command === "version") return process.stdout.write(VERSION + "\n");
 
   const repo = repoInfo(process.cwd());
+  // Remove temp Git index files left by killed writers before doing any work.
+  cleanupStaleTempIndexes(repo);
 
   if (command === "init") {
     ensureState(repo);

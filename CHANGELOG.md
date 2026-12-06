@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.1] - 2026-12-06
+
+### Fixed
+
+- A board write no longer leaves its temporary Git index in `.hive/`: the
+  `GIT_INDEX_FILE` lives under `os.tmpdir()` with a unique pid+random name, is
+  registered for exit cleanup and is always removed by `finally` on success and on
+  thrown errors. Killed writers previously leaked binary `index-tasks-*` files into
+  the repository (82 were found in a real checkout).
+- Command startup sweeps stale temp index files: legacy `index-tasks-*` in the state
+  dir and current `hive-tasks-index-*` in `os.tmpdir()` are removed when older than
+  ten minutes and their embedded pid is no longer alive; fresh files and files owned
+  by a live process are kept.
+
+### Tests
+
+- `test/temp-index.test.mjs`: a successful write leaves no files in `.hive/` or the
+  temp dir, a throwing write still cleans up (and the board stays readable), and the
+  startup sweep removes stale dead-pid files while keeping live/fresh ones.
+
 ## [1.11.0] - 2026-12-06
 
 ### Fixed

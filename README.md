@@ -159,6 +159,11 @@ $ hive-tasks list --json --state pending --limit 50 --cursor 50   # next page
   error. A row whose card id disagrees with the tree entry is counted in `skipped`
   (and `show` refuses it) instead of disappearing silently.
 
+The temporary `GIT_INDEX_FILE` used by a board write lives under the system temp
+directory, not `.hive/`, and is removed on success and on failures. A command start
+also sweeps stale temp index files older than ten minutes whose pid is dead, so a
+killed writer cannot grow a pile of binary index files in the repository.
+
 A `list` without `--limit`/`--cursor` keeps returning the full array. `counts --json`
 returns the per-state numbers from that index without parsing any card:
 

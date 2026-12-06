@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { git, gitBuffer, out } from "./git.js";
 import { currentStage, isStaged } from "./stage.js";
@@ -379,6 +380,90 @@ export function summarizeIndex(repo) {
   return summarizeEntries(readIndexForRead(repo).entries);
 }
 
+/** GIT_INDEX_FILE temp files never live in the repository. Old releases wrote
+ * `index-tasks-*` into .hive/, so a killed process leaked binary Git index files
+ * there; startup cleanup removes stale ones (older than 10 minutes and a dead pid).
+ */
+export const TEMP_INDEX_PREFIX = "hive-tasks-index-";
+const LEGACY_INDEX_PREFIX = "index-tasks-";
+const STALE_TEMP_INDEX_MS = 10 * 60 * 1000;
+const activeTempIndexes = new Set();
+let exitCleanupInstalled = false;
+
+function installExitCleanup() {
+  if (exitCleanupInstalled) return;
+  exitCleanupInstalled = true;
+  // Best effort for a normal exit path; killed processes are covered by the
+  // startup sweep. `finally` in write() handles every thrown error.
+  process.once("exit", () => {
+    for (const file of activeTempIndexes) {
+      try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+    }
+  });
+}
+
+function tempIndexPath() {
+  installExitCleanup();
+  const file = path.join(os.tmpdir(), TEMP_INDEX_PREFIX + process.pid + "-" + crypto.randomBytes(6).toString("hex"));
+  activeTempIndexes.add(file);
+  return file;
+}
+
+function removeTempIndex(file) {
+  try { fs.rmSync(file, { force: true }); } catch { /* already gone */ }
+  activeTempIndexes.delete(file);
+}
+
+function indexFilePid(name) {
+  for (const prefix of [LEGACY_INDEX_PREFIX, TEMP_INDEX_PREFIX]) {
+    if (!name.startsWith(prefix)) continue;
+    const match = /^(\d+)(?:-|$)/.exec(name.slice(prefix.length));
+    return match ? Number(match[1]) : null;
+  }
+  return null;
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === "EPERM");
+  }
+}
+
+/**
+ * Remove temp Git index files left behind by killed processes. A file is stale
+ * only when it is older than ten minutes and its embedded pid is no longer alive;
+ * fresh files and live writers are kept. Scans the repository state dir (legacy
+ * `index-tasks-*` names) and os.tmpdir() (current `hive-tasks-index-*`).
+ */
+export function cleanupStaleTempIndexes(repo, { now = Date.now(), isAlive = processAlive } = {}) {
+  const dirs = [];
+  if (repo && repo.stateDir) dirs.push(repo.stateDir);
+  dirs.push(os.tmpdir());
+  const seen = new Set();
+  for (const dir of dirs) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    let names;
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!name.startsWith(LEGACY_INDEX_PREFIX) && !name.startsWith(TEMP_INDEX_PREFIX)) continue;
+      const file = path.join(dir, name);
+      let stat;
+      try { stat = fs.statSync(file); } catch { continue; }
+      if (!stat.isFile()) continue;
+      if (now - stat.mtimeMs <= STALE_TEMP_INDEX_MS) continue;
+      const pid = indexFilePid(name);
+      if (pid !== null && isAlive(pid)) continue;
+      try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
 function hashBlob(repo, value) {
   return out(["hash-object", "-w", "--stdin"], { cwd: repo.top, input: JSON.stringify(value) });
 }
@@ -390,7 +475,9 @@ function hashBlob(repo, value) {
  * moved underneath us (caller retries).
  */
 function write(repo, tasks, expectedSha) {
-  const indexFile = path.join(repo.stateDir, "index-tasks-" + process.pid + "-" + crypto.randomBytes(4).toString("hex"));
+  // The temp index goes to the system temp dir, not the repository: a killed
+  // process must never leave a binary Git index inside .hive/.
+  const indexFile = tempIndexPath();
   const env = { GIT_INDEX_FILE: indexFile };
   try {
     fs.mkdirSync(repo.stateDir, { recursive: true });
@@ -414,7 +501,7 @@ function write(repo, tasks, expectedSha) {
     writeIndex(repo, tree, buildIndexEntries(tasks));
     return true;
   } finally {
-    fs.rmSync(indexFile, { force: true });
+    removeTempIndex(indexFile);
   }
 }
 

@@ -149,6 +149,10 @@ $ hive-tasks list --json --state pending --limit 50 --cursor 50   # 下一页
   扫描或崩溃。索引行 id 与卡片 id 不一致时计入 `skipped`（`show` 会拒绝），不再
   静默丢卡。
 
+写板用的临时 `GIT_INDEX_FILE` 放在系统临时目录，不落在 `.hive/`；成功和失败路径都会
+删除。命令启动时还会清理超过 10 分钟且 pid 已死的陈旧临时索引文件，进程被杀也不会在
+仓库里堆积二进制索引文件。
+
 不带 `--limit`/`--cursor` 的 `list` 仍返回完整数组。`counts --json` 直接从索引返回
 各状态计数，不解析任何卡片：
 
