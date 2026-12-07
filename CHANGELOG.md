@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows
 
 - README (en + zh): link the gc section to hive `docs/OPERATIONS.md`, the day-two operations map (lesson decay, cross-repo watches).
 
+## [1.14.1] - 2026-12-08
+
+### Documentation
+
+- Terminology unified on "task" (docs, CLI help and error messages no longer say
+  card), with the split wording smoothed to match. No code or behavior change.
 ## [1.14.0] - 2026-12-08
 
 ### Added
