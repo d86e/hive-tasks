@@ -75,7 +75,7 @@ token-tests-ba66                  pending  tester     token tests
 | init | 创建 .hive/，并在 AGENTS.md 里加 hive-tasks 小节 |
 | add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 创建任务；非草稿任务必须带 --acceptance，--draft 创建草稿任务；--review-of 挂到它要评审的任务上；--stage/--stages 建阶段链 |
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
-| split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的任务替换一个任务；父任务默认标 superseded 并指向第一个新任务，--keep 保留父任务并让新任务以它为前置 |
+| split <id> --into '<json array>' [--keep] [--reason R] [--json] | 把一个任务拆成更细的多个任务；父任务默认标 superseded 并指向第一个新任务，--keep 保留父任务并让新任务以它为前置 |
 | supersede <id> --reason R [--replaced-by ID] | 退休一张任务（不是 done/failed），不再进入 ready、next 和 claim |
 | list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore, skipped }`），stateChangedAt 倒序；默认隐藏 superseded 任务，--include-superseded 返回全量 |
 | show <id> [--json] | 单个任务、它的阶段链、draft/superseded 标记，以及解析到的角色来源 |
@@ -213,7 +213,7 @@ $ hive-tasks edit old-plan-1a2b --superseded --reason "replaced"   # 或 --no-su
 `{ task, fields }`，`fields` 只列变化的字段名，不存字段值；lane 没变，所以 stateChangedAt
 不动。
 
-`split` 用 JSON 数组给出的至少两个更细的任务替换一张任务：
+`split` 把一个任务拆成 JSON 数组给出的至少两个更细任务：
 
 ~~~bash
 $ hive-tasks split auth-takes-an-object-dea2 --into '[
