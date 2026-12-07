@@ -76,9 +76,9 @@ token-tests-ba66                  pending  tester     token tests
 | init | create .hive/ and the hive-tasks section in AGENTS.md |
 | add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a task; --acceptance is required unless --draft; --review-of links it to the task it tests; --stage/--stages build a stage chain |
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
-| split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer cards; the parent is marked superseded unless --keep keeps it and gates the cards on it |
+| split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer tasks; the parent is marked superseded unless --keep keeps it and gates the tasks on it |
 | supersede <id> --reason R [--replaced-by ID] | retire a task without done/failed; it leaves ready, next and claim |
-| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | every task, or one server-side live page (`{ items, total, cursor, hasMore, skipped }`) newest stateChangedAt first; superseded cards are hidden unless --include-superseded |
+| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | every task, or one server-side live page (`{ items, total, cursor, hasMore, skipped }`) newest stateChangedAt first; superseded tasks are hidden unless --include-superseded |
 | show <id> [--json] | one task, its stage chain, the draft and superseded flags, and the resolved role source |
 | ready [--limit N] [--role R] [--json] | pending, non-draft, non-superseded tasks whose dependencies are done, ordered by priority then age |
 | next [--role R] [--json] | the single best candidate |
@@ -125,9 +125,9 @@ is required: no daemon watches ports, and no claim is refused because of one.
 
 ## Reasoning hints
 
-A card can carry two optional hints for the agent that will work it: `effort`
+A task can carry two optional hints for the agent that will work it: `effort`
 (`none`, `off`, `low`, `medium`, `high`, `max`) and a free-form `model` string. Set them on creation
-with `--effort`/`--model`, or later with `edit` while the card is pending or failed. An
+with `--effort`/`--model`, or later with `edit` while the task is pending or failed. An
 empty value means "no hint" on add and "do not override" on edit.
 
 ~~~bash
@@ -136,7 +136,7 @@ $ hive-tasks add --title "refactor auth" --acceptance "npm test -- auth" --effor
 
 The hints are stored in the task blob and printed by `list`, `show`, paginated list and
 `ready --json`. They are metadata only: dispatch, readiness and claim never read them,
-and cards written before 1.14.0 (or without a hint) read as empty strings.
+and tasks written before 1.14.0 (or without a hint) read as empty strings.
 
 ## Stats
 ## Stats
@@ -167,13 +167,13 @@ $ hive-tasks list --json --state pending --limit 50 --cursor 50   # next page
   `--cursor` only accept decimal integers in their documented ranges (`0x10`, `1e1`,
   `+3`, `2.0`, a padded `" 5 "` and `-0` are refused);
 - `total` is the filtered live count, so the caller knows how many pages remain;
-- superseded cards are hidden by default, so the page total matches `counts`;
+- superseded tasks are hidden by default, so the page total matches `counts`;
   `--include-superseded` returns the inventory view instead;
-- only the page's cards are read from git; filtering, ordering and the total come from
+- only the page's tasks are read from git; filtering, ordering and the total come from
   a lightweight index (`refs/hive/v1/tasks-index`). Read commands never write that
   index — a missing/stale/corrupt one is rebuilt in memory for that command and
   `reindex` persists it; a read-only checkout with no usable index fails with a clear
-  error. A row whose card id disagrees with the tree entry is counted in `skipped`
+  error. A row whose task id disagrees with the tree entry is counted in `skipped`
   (and `show` refuses it) instead of disappearing silently.
 
 The temporary `GIT_INDEX_FILE` used by a board write lives under the system temp
@@ -182,7 +182,7 @@ also sweeps stale temp index files older than ten minutes whose pid is dead, so 
 killed writer cannot grow a pile of binary index files in the repository.
 
 A `list` without `--limit`/`--cursor` keeps returning the full array. `counts --json`
-returns the per-state numbers from that index without parsing any card:
+returns the per-state numbers from that index without parsing any task:
 
 ~~~bash
 $ hive-tasks counts --json
@@ -190,17 +190,17 @@ $ hive-tasks counts --json
   "superseded": 2, "oldestPending": { "id": "auth-token-a1b2", "createdAt": "..." } }
 ~~~
 
-`show <id> --json` reads exactly that one card blob. `stats` keeps its older shape
+`show <id> --json` reads exactly that one task blob. `stats` keeps its older shape
 (byState, byRole, superseded, oldestPending) and is index-backed too. `ready` and `next`
 are index-backed as well: dependencies, draft/superseded/fix flags, stage readiness,
 reclaim expiry and queue order come from the index, so a dispatcher on a 100k-task board
-no longer scans every card.
+no longer scans every task.
 
 ## How a claim works
 
 1. the task CAS moves pending -> claimed in the task tree (one winner per task). If every
    CAS retry loses to another writer the claim exits 1 with a contention message and
-   announces nothing; events and presence refs are written only after the card persists;
+   announces nothing; events and presence refs are written only after the task persists;
 2. every scope path is announced on the hive-consensus announcement board; the latest
    announcement wins and a live announcement by another agent is reported as an
    overlap;
@@ -230,7 +230,7 @@ announcer (or the editor) and removed paths that a claim of this task wrote are 
 The edit event stores `{ task, fields }` where `fields` names the changed fields, never
 their values, and stateChangedAt does not move because the lane did not change.
 
-`split` replaces one task with at least two finer cards given as a JSON array:
+`split` replaces one task with at least two finer tasks given as a JSON array:
 
 ~~~bash
 $ hive-tasks split auth-takes-an-object-dea2 --into '[
@@ -240,11 +240,11 @@ $ hive-tasks split auth-takes-an-object-dea2 --into '[
 ~~~
 
 Each entry takes title (required), role, scope, acceptance and after; missing fields are
-inherited from the parent, and every resulting card must have an acceptance command. The
+inherited from the parent, and every resulting task must have an acceptance command. The
 parent is marked superseded (its lane is unchanged) and `replacedBy` points at the first
-new card; `--keep` keeps the parent and makes every card list it in `after`, so the cards
+new task; `--keep` keeps the parent and makes every task list it in `after`, so the tasks
 only become ready after the parent is done. `--json` returns `{ task, cards }`; the
-task_split event records the parent and card ids. A claimed or done task cannot be split,
+task_split event records the parent and task ids. A claimed or done task cannot be split,
 and splitting an already superseded task is refused.
 
 `supersede <id> --reason R [--replaced-by ID]` retires a task without changing its lane:
@@ -335,7 +335,7 @@ The rule is mechanical: add without either flag exits 2 and writes no task.
 
 ~~~bash
 $ hive-tasks add --title "auth takes an object"
-hive-tasks: add: --acceptance is required (or pass --draft for a draft card)   # exit 2
+hive-tasks: add: --acceptance is required (or pass --draft for a draft task)   # exit 2
 ~~~
 
 When hive mode is freeze, ready returns only tasks tagged fix and claim refuses anything

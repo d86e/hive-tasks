@@ -75,9 +75,9 @@ token-tests-ba66                  pending  tester     token tests
 | init | 创建 .hive/，并在 AGENTS.md 里加 hive-tasks 小节 |
 | add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 创建任务；非草稿任务必须带 --acceptance，--draft 创建草稿任务；--review-of 挂到它要评审的任务上；--stage/--stages 建阶段链 |
 | edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
-| split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的卡替换一张任务；父任务默认标 superseded 并指向第一张新卡，--keep 保留父任务并让新卡以它为前置 |
+| split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的任务替换一个任务；父任务默认标 superseded 并指向第一个新任务，--keep 保留父任务并让新任务以它为前置 |
 | supersede <id> --reason R [--replaced-by ID] | 退休一张任务（不是 done/failed），不再进入 ready、next 和 claim |
-| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore, skipped }`），stateChangedAt 倒序；默认隐藏 superseded 卡，--include-superseded 返回全量 |
+| list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore, skipped }`），stateChangedAt 倒序；默认隐藏 superseded 任务，--include-superseded 返回全量 |
 | show <id> [--json] | 单个任务、它的阶段链、draft/superseded 标记，以及解析到的角色来源 |
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿、非 superseded 任务，按优先级、再按时间排序 |
 | next [--role R] [--json] | 只给最优的那一个 |
@@ -121,7 +121,7 @@ hive-tasks add --title "跑迁移"        --acceptance "npm run migrate:verify" 
 
 ## 推理提示
 
-任务卡可以带两个可选提示，供执行它的 agent 使用：`effort`（none、off、low、medium、high、max）和
+任务可以带两个可选提示，供执行它的 agent 使用：`effort`（none、off、low、medium、high、max）和
 自由字符串 `model`。创建时用 `--effort`/`--model` 设置；pending 或 failed 的任务之后可用
 `edit` 修改。空值在 add 表示“不设置”，在 edit 表示“不覆盖”。
 
@@ -157,20 +157,20 @@ $ hive-tasks list --json --state pending --limit 50 --cursor 50   # 下一页
 - `cursor` 是上一页返回的数字偏移；`--limit`/`--cursor` 只接受文档范围内的十进制
   整数（`0x10`、`1e1`、`+3`、`2.0`、带空格的 `" 5 "`、`-0` 都会被拒）；
 - `total` 是过滤后的存活总数，调用方能算出还剩几页；
-- 默认隐藏 superseded 卡，因此分页 total 与 `counts` 对得上；
+- 默认隐藏 superseded 任务，因此分页 total 与 `counts` 对得上；
   `--include-superseded` 返回包含它们的全量视图；
-- 只读取当前页的卡片 blob；过滤、排序和总数来自轻量索引
+- 只读取当前页的任务 blob；过滤、排序和总数来自轻量索引
   （`refs/hive/v1/tasks-index`）。只读命令永不写该索引：缺失/过期/损坏时只为本次
   命令在内存中重建，`reindex` 才持久化；只读仓库没有可用索引时明确报错，不会全树
-  扫描或崩溃。索引行 id 与卡片 id 不一致时计入 `skipped`（`show` 会拒绝），不再
-  静默丢卡。
+  扫描或崩溃。索引行 id 与任务 id 不一致时计入 `skipped`（`show` 会拒绝），不再
+  静默丢任务。
 
 写板用的临时 `GIT_INDEX_FILE` 放在系统临时目录，不落在 `.hive/`；成功和失败路径都会
 删除。命令启动时还会清理超过 10 分钟且 pid 已死的陈旧临时索引文件，进程被杀也不会在
 仓库里堆积二进制索引文件。
 
 不带 `--limit`/`--cursor` 的 `list` 仍返回完整数组。`counts --json` 直接从索引返回
-各状态计数，不解析任何卡片：
+各状态计数，不解析任何任务：
 
 ~~~bash
 $ hive-tasks counts --json
@@ -178,15 +178,15 @@ $ hive-tasks counts --json
   "superseded": 2, "oldestPending": { "id": "auth-token-a1b2", "createdAt": "..." } }
 ~~~
 
-`show <id> --json` 只读取那一张卡的 blob。`stats` 保持原有输出形状
+`show <id> --json` 只读取那一个任务的 blob。`stats` 保持原有输出形状
 （byState、byRole、superseded、oldestPending），同样由索引支撑。`ready` 和 `next` 也走
 索引：依赖状态、draft/superseded/fix 标记、阶段就绪、认领过期和排队顺序都从索引行
-计算，只解析返回给调用方的卡片，因此 10 万卡仓库上的调度器不再全树扫描。
+计算，只解析返回给调用方的任务，因此 10 万任务仓库上的调度器不再全树扫描。
 
 ## claim 怎么走
 
 1. 任务 CAS 把 pending 推到 claimed（一个任务唯一赢家）。若每次 CAS 重试都被别的写者抢先，
-   claim 会以退出码 1 报 contention 并且不写任何公告；事件和 presence ref 只在卡片落库后写；
+   claim 会以退出码 1 报 contention 并且不写任何公告；事件和 presence ref 只在任务落库后写；
 2. scope 里每个路径都公告到 hive-consensus 的公告看板：后来者覆盖公告，别人的存活公告
    作为 overlap 返回；
 3. done、fail、reopen 和 rm --force 释放这次认领自己写的公告（retry 只接受 failed 任务，
@@ -209,11 +209,11 @@ $ hive-tasks edit old-plan-1a2b --superseded --reason "replaced"   # 或 --no-su
 
 空 `--acceptance` 会被拒绝；`--acceptance -` 仅对草稿任务清空验收。`--priority` 必须是
 整数，`--after-set` 会拒绝依赖环；scope 改动会同步任务自己的公告：新增路径以任务的公告者
-（没有就用编辑者）身份公告，被移除且由这张任务认领写下的公告会被释放。edit 事件形如
+（没有就用编辑者）身份公告，被移除且由这个任务认领写下的公告会被释放。edit 事件形如
 `{ task, fields }`，`fields` 只列变化的字段名，不存字段值；lane 没变，所以 stateChangedAt
 不动。
 
-`split` 用 JSON 数组给出的至少两张更细的卡替换一张任务：
+`split` 用 JSON 数组给出的至少两个更细的任务替换一张任务：
 
 ~~~bash
 $ hive-tasks split auth-takes-an-object-dea2 --into '[
@@ -222,9 +222,9 @@ $ hive-tasks split auth-takes-an-object-dea2 --into '[
   ]'
 ~~~
 
-每项可带 title（必填）、role、scope、acceptance、after；缺省字段从父任务继承，且每张新卡
-都必须有验收命令。父任务被标 superseded（lane 不变）并让 `replacedBy` 指向第一张新卡；
-加 `--keep` 时保留父任务，每张新卡的 `after` 都引用它，所以父任务 done 后新卡才 ready。
+每项可带 title（必填）、role、scope、acceptance、after；缺省字段从父任务继承，且每个新任务
+都必须有验收命令。父任务被标 superseded（lane 不变）并让 `replacedBy` 指向第一个新任务；
+加 `--keep` 时保留父任务，每个新任务的 `after` 都引用它，所以父任务 done 后新任务才 ready。
 `--json` 返回 `{ task, cards }`，task_split 事件记录父子 id。claimed 或 done 的任务不能
 拆分，已 superseded 的任务也不能再拆。
 
