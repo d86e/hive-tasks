@@ -74,8 +74,8 @@ token-tests-ba66                  pending  tester     token tests
 | Command | Effect |
 | --- | --- |
 | init | create .hive/ and the hive-tasks section in AGENTS.md |
-| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a task; --acceptance is required unless --draft; --review-of links it to the task it tests; --stage/--stages build a stage chain |
-| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
+| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | create a task; --acceptance is required unless --draft; --review-of links it to the task it tests; --stage/--stages build a stage chain |
+| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--superseded\|--no-superseded] | change only the fields you pass, on a pending or failed task; an empty --acceptance is refused and --acceptance - clears it on a draft; a scope edit syncs the task's announcements |
 | split <id> --into '<json array>' [--keep] [--reason R] [--json] | replace a task with finer cards; the parent is marked superseded unless --keep keeps it and gates the cards on it |
 | supersede <id> --reason R [--replaced-by ID] | retire a task without done/failed; it leaves ready, next and claim |
 | list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | every task, or one server-side live page (`{ items, total, cursor, hasMore, skipped }`) newest stateChangedAt first; superseded cards are hidden unless --include-superseded |
@@ -123,6 +123,22 @@ Two tasks that name the same resource can be claimed at the same time: the claim
 announces the key and reports an existing live announcement as an overlap. Nothing else
 is required: no daemon watches ports, and no claim is refused because of one.
 
+## Reasoning hints
+
+A card can carry two optional hints for the agent that will work it: `effort`
+(`none`, `off`, `low`, `medium`, `high`, `max`) and a free-form `model` string. Set them on creation
+with `--effort`/`--model`, or later with `edit` while the card is pending or failed. An
+empty value means "no hint" on add and "do not override" on edit.
+
+~~~bash
+$ hive-tasks add --title "refactor auth" --acceptance "npm test -- auth" --effort high --model gpt-5.2-codex
+~~~
+
+The hints are stored in the task blob and printed by `list`, `show`, paginated list and
+`ready --json`. They are metadata only: dispatch, readiness and claim never read them,
+and cards written before 1.14.0 (or without a hint) read as empty strings.
+
+## Stats
 ## Stats
 
 ~~~bash

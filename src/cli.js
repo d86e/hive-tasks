@@ -4,7 +4,7 @@ import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { DEFAULT_PAGE_LIMIT, cleanupStaleTempIndexes, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
-import { create, isDraft, isReady, isReclaimable, isSuperseded, now, order, reopenPatch, transition } from "./task.js";
+import { create, isDraft, isReady, isReclaimable, isSuperseded, normalizeEffort, normalizeModel, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
   currentStage,
@@ -33,9 +33,11 @@ const USAGE = [
   "  hive-tasks init                                  create .hive/ and the AGENTS.md section",
   "  hive-tasks add --title T (--acceptance CMD | --draft) [--role R] [--scope P]...",
   "                    [--after ID]... [--review-of ID] [--tag T] [--priority N] [--goal G]",
+  "                    [--effort none|off|low|medium|high|max] [--model M]",
   "                    [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]",
   "  hive-tasks edit <id> [--title T] [--scope-add P]... [--scope-remove P]...",
   "                    [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T|-T]... [--role R]",
+  "                    [--effort none|off|low|medium|high|max] [--model M]",
   "                                                   change only the fields you pass",
   "  hive-tasks split <id> --into '<json array>' [--keep] [--reason R] [--json]",
   "                                                   replace a task with finer entries; the old",
@@ -93,7 +95,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false, archive: false, list: false, before: null, keepEventsMb: null };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false, archive: false, list: false, before: null, keepEventsMb: null, effort: null, model: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -136,6 +138,8 @@ function parse(argv) {
     else if (arg === "--list") out.list = true;
     else if (arg === "--before") out.before = value(argv, i++, arg);
     else if (arg === "--keep-events-mb") out.keepEventsMb = value(argv, i++, arg);
+    else if (arg === "--effort") out.effort = value(argv, i++, arg);
+    else if (arg === "--model") out.model = value(argv, i++, arg);
     else if (arg === "--title") out.title = value(argv, i++, arg);
     else if (arg === "--goal") out.goal = value(argv, i++, arg);
     else if (arg === "--priority") out.priority = Number(value(argv, i++, arg));
@@ -312,6 +316,20 @@ function planEdit(task, options, map) {
       && [...tags].sort().join("\u0000") === [...task.tags].sort().join("\u0000");
     if (!same) { patch.tags = tags; fields.push("tags"); }
   }
+  if (options.effort !== null) {
+    const raw = String(options.effort).trim();
+    if (raw !== "") {
+      const effort = normalizeEffort(raw);
+      if (effort !== (task.effort || "")) { patch.effort = effort; fields.push("effort"); }
+    }
+  }
+  if (options.model !== null) {
+    const raw = String(options.model).trim();
+    if (raw !== "") {
+      const model = normalizeModel(raw);
+      if (model !== (task.model || "")) { patch.model = model; fields.push("model"); }
+    }
+  }
   const clear = [];
   if (options.supersedeFlag !== null) {
     if (options.supersedeFlag === true) {
@@ -424,6 +442,9 @@ function alignedCards(repo, rows) {
 function viewTask(task) {
   return {
     ...task,
+    // Old blobs do not carry these optional hints; readers see them as empty.
+    effort: typeof task.effort === "string" ? task.effort : "",
+    model: typeof task.model === "string" ? task.model : "",
     ...stageView(task),
     stateChangedAt: task.stateChangedAt || task.updatedAt,
   };
@@ -716,9 +737,11 @@ function run(argv) {
       || options.scopeRemove.length > 0
       || options.afterSet !== null
       || options.tags.length > 0
-      || options.supersedeFlag !== null;
+      || options.supersedeFlag !== null
+      || options.effort !== null
+      || options.model !== null;
     if (!hasEdit) {
-      fail("edit needs at least one field: --title, --scope-add, --scope-remove, --acceptance, --priority, --after-set, --tag, --role, --superseded", 2);
+      fail("edit needs at least one field: --title, --scope-add, --scope-remove, --acceptance, --priority, --after-set, --tag, --role, --superseded, --effort, --model", 2);
     }
 
     // Metadata only: the lane (state/stage/stageState) never changes here, so
@@ -893,6 +916,14 @@ function run(argv) {
     }
     const after = [...options.after];
     if (options.reviewOf && !after.includes(options.reviewOf)) after.push(options.reviewOf);
+    let effort = null;
+    let model = null;
+    try {
+      effort = normalizeEffort(options.effort);
+      model = normalizeModel(options.model);
+    } catch (error) {
+      fail(error.message, 2);
+    }
     const task = create({
       title: options.title,
       goal: options.goal,
@@ -906,6 +937,8 @@ function run(argv) {
       draft: options.draft,
       createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
       stages,
+      effort,
+      model,
     });
     const result = mutate(repo, (tasks) => {
       const ids = byId(tasks);

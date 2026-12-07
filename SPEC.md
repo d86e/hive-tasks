@@ -104,6 +104,8 @@ instead of leaving a half-archived task.
   "owner": null,
   "attempt": 0,
   "priority": 0,
+  "effort": "high",
+  "model": "gpt-5.2-codex",
   "tags": [],
   "acceptance": "npm test -- auth",
   "claimedUntil": null,
@@ -128,6 +130,8 @@ instead of leaving a half-archived task.
 | Field | Meaning |
 | --- | --- |
 | goal | what the agent should achieve; free text, no format |
+| effort | optional reasoning-effort hint: none, off, low, medium, high or max (`off` is the explicit no-thinking alias and is stored verbatim; a dispatcher may map it to none). Stored only when set; cards from before 1.14.0 omit it and readers report "" |
+| model | optional free-form model id for the agent that works the card. Stored only when set; cards from before 1.14.0 omit it and readers report "" |
 | role | the role the team agrees on (coder, tester, reviewer, ...); routing metadata, never an access check, so claim does not verify it. For a staged task it is the display/fallback role; routing uses the stage role. When --role is omitted at creation, the first stage's role is used for a staged task, else worker |
 | scope | paths or resource keys the task expects to touch; announced on the hive-consensus announcement board, where a live overlap is information, never a refusal. A resource key is any stable string such as resource:port:3000 |
 | after | ids that must be done before this becomes ready |
@@ -412,6 +416,11 @@ add requires `--acceptance` unless `--draft` is passed; without either it exits 
 `add: --acceptance is required (or pass --draft for a draft card)`. The rule applies to
 staged tasks too: per-stage acceptance is what done --verify runs, but task creation still
 needs an acceptance command unless the task is a draft (section 3.2).
+
+`--effort none|off|low|medium|high|max` and `--model M` set two optional reasoning hints on a
+card. Empty/missing means no hint on add and "do not override" on edit. The values are
+validated (effort is an enum; model must be a non-empty string without control
+characters) and are metadata only: ready, claim and dispatch never read them.
 
 `plan --file FILE` takes a JSON array of entries and is the way to create a whole
 dependency tree in one transaction; without --file the plan is read from stdin. An

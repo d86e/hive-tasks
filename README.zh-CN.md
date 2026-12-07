@@ -73,8 +73,8 @@ token-tests-ba66                  pending  tester     token tests
 | 命令 | 效果 |
 | --- | --- |
 | init | 创建 .hive/，并在 AGENTS.md 里加 hive-tasks 小节 |
-| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 创建任务；非草稿任务必须带 --acceptance，--draft 创建草稿任务；--review-of 挂到它要评审的任务上；--stage/--stages 建阶段链 |
-| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
+| add --title T (--acceptance CMD \| --draft) [--role R] [--scope P] [--after ID] [--review-of ID] [--tag T] [--priority N] [--goal G] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--stage ROLE[:ACCEPTANCE]] [--stages FILE] | 创建任务；非草稿任务必须带 --acceptance，--draft 创建草稿任务；--review-of 挂到它要评审的任务上；--stage/--stages 建阶段链 |
+| edit <id> [--title T] [--scope-add P] [--scope-remove P] [--acceptance CMD] [--priority N] [--after-set ID,ID] [--tag +T/-T] [--role R] [--effort none\|off\|low\|medium\|high\|max] [--model M] [--superseded\|--no-superseded] | 只改传入的字段，且只对 pending/failed 任务生效；空 --acceptance 被拒，草稿可用 --acceptance - 清空；scope 改动会同步任务自己的公告 |
 | split <id> --into '<json array>' [--keep] [--reason R] [--json] | 用更细的卡替换一张任务；父任务默认标 superseded 并指向第一张新卡，--keep 保留父任务并让新卡以它为前置 |
 | supersede <id> --reason R [--replaced-by ID] | 退休一张任务（不是 done/failed），不再进入 ready、next 和 claim |
 | list [--state S] [--role R] [--json] [--limit N] [--cursor C] [--include-superseded] | 所有任务，或一页服务端分页结果（`{ items, total, cursor, hasMore, skipped }`），stateChangedAt 倒序；默认隐藏 superseded 卡，--include-superseded 返回全量 |
@@ -119,6 +119,20 @@ hive-tasks add --title "跑迁移"        --acceptance "npm run migrate:verify" 
 两个任务写了同一个资源，可以同时被认领：后一次认领会公告这个 key，并把人家的存活公告
 作为 overlap 返回。不需要额外的东西：没有守护进程去盯端口，也没有认领会因此被拒。
 
+## 推理提示
+
+任务卡可以带两个可选提示，供执行它的 agent 使用：`effort`（none、off、low、medium、high、max）和
+自由字符串 `model`。创建时用 `--effort`/`--model` 设置；pending 或 failed 的任务之后可用
+`edit` 修改。空值在 add 表示“不设置”，在 edit 表示“不覆盖”。
+
+~~~bash
+$ hive-tasks add --title "重构 auth" --acceptance "npm test -- auth" --effort high --model gpt-5.2-codex
+~~~
+
+提示写入 task blob，并由 `list`、`show`、分页 list 和 `ready --json` 输出。它们只是元数据：
+dispatch、ready 和 claim 都不读取；1.14.0 之前写入（或没有设置提示）的任务读出来是空字符串。
+
+## 统计
 ## 统计
 
 ~~~bash

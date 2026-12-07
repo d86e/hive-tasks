@@ -10,6 +10,23 @@ All notable changes to this project are documented here. The format follows
 
 - README (en + zh): link the gc section to hive `docs/OPERATIONS.md`, the day-two operations map (lesson decay, cross-repo watches).
 
+## [1.14.0] - 2026-12-08
+
+### Added
+
+- Optional reasoning hints on a task: `effort` = none|off|low|medium|high|max (unset by
+  default; `off` is the explicit no-thinking alias and is saved verbatim) and a free-form `model` string. `add` and `edit` accept `--effort`/`--model`
+  and validate them (effort enum, model non-empty without control characters); an empty
+  value means no hint on add and "do not override" on edit.
+- The task blob stores `effort`/`model` only when set, `list`/`show`/paginated list and
+  `ready --json` print them (missing fields read as empty strings), and old tasks are
+  unaffected. Dispatch, readiness and claim ignore the hints entirely.
+
+### Tests
+
+- `test/effort.test.mjs`: add/set and output, absent hints, invalid effort values, edit
+  set/keep/empty-no-override plus the task_edit fields, legacy cards without the fields,
+  and paginated output.
 ## [1.13.0] - 2026-12-07
 
 ### Added

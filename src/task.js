@@ -3,6 +3,26 @@ import { initialStageFields, isStageReady } from "./stage.js";
 
 export const STATES = ["pending", "claimed", "done", "failed"];
 export const ROLES = ["coder", "tester", "reviewer", "researcher", "planner", "worker"];
+/** Optional reasoning-effort hint; it is routing metadata only, never dispatch. */
+export const EFFORT_LEVELS = ["none", "off", "low", "medium", "high", "max"];
+
+/** "" / null keep the field absent; an invalid level is a usage error. */
+export function normalizeEffort(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (text === "") return null;
+  if (!EFFORT_LEVELS.includes(text)) throw new Error("effort must be one of none, off, low, medium, high, max");
+  return text;
+}
+
+/** Optional model id; "" / null keep the field absent. */
+export function normalizeModel(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (text === "") return null;
+  if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error("model must be a non-empty string without control characters");
+  return text;
+}
 
 export function slug(title) {
   const base = String(title)
@@ -21,7 +41,7 @@ export function now() {
   return new Date().toISOString();
 }
 
-export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages, draft }) {
+export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages, draft, effort, model }) {
   if (!title || !title.trim()) throw new Error("title is required");
   const time = now();
   const firstRole = Array.isArray(stages) && stages[0] ? stages[0].role : null;
@@ -53,6 +73,12 @@ export function create({ title, goal, role, scope, after, priority, createdBy, t
   // pending/claimed/done/failed machine but is never dispatched. Normal cards
   // omit the key entirely, exactly like the other optional fields.
   if (draft) task.draft = true;
+  // Optional model hints are stored only when set; old blobs simply omit them
+  // and readers treat a missing value as empty.
+  const normalizedEffort = normalizeEffort(effort);
+  if (normalizedEffort !== null) task.effort = normalizedEffort;
+  const normalizedModel = normalizeModel(model);
+  if (normalizedModel !== null) task.model = normalizedModel;
   // A card without stages is untouched: no stage fields are stored at all, so
   // 1.3.0 blobs and 1.4.0 legacy blobs are identical.
   if (stages && stages.length > 0) Object.assign(task, initialStageFields(stages));
