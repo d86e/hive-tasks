@@ -43,6 +43,11 @@ All notable changes to this project are documented here. The format follows
   the previous tree and index untouched.
 - `test/claim-many.test.mjs`: partial success, atomic no-op on a lost CAS, concurrent
   claim-many single-winner behaviour, one batch read and argument validation.
+### Performance
+
+- Measured on a local board (times are observed, not estimates): `list --limit 20`
+  ≈168 ms; `claim-many --ids` for 5 cards ≈699 ms, versus ≈3616 ms for five
+  sequential `claim` calls.
 ## [1.14.0] - 2026-12-08
 
 ### Added
