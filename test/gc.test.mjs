@@ -93,7 +93,7 @@ test("gc archives terminal tasks into one batch and maps every id in the index",
   }
 
   // Removed from the live tree; the pending task stays.
-  const tree = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter(Boolean);
+  const tree = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter((name) => Boolean(name) && name !== "_index.json");
   assert.deepEqual(tree, [pendingId]);
   const listed = j(dir, ["list", "--json"]).map((task) => task.id);
   assert.deepEqual(listed, [pendingId]);
@@ -114,7 +114,7 @@ test("gc protects tasks that a task staying on the board still references", () =
   const index = archiveIndex(dir);
   assert.ok(index.tasks[independent]);
   assert.equal(index.tasks[upstream], undefined, "a referenced task must stay");
-  const tree = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter(Boolean);
+  const tree = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter((name) => Boolean(name) && name !== "_index.json");
   assert.deepEqual(tree.sort(), [blocked, review, upstream].sort());
 
   // Once the referencing tasks are gone, the upstream can be archived next time.
@@ -229,7 +229,7 @@ test("gc --list lists every batch, including a second one", () => {
   const index = archiveIndex(dir);
   assert.equal(index.batches.length, 2);
   assert.ok(index.tasks[secondId]);
-  assert.equal(git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).trim(), "");
+  assert.deepEqual(git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter((name) => Boolean(name) && name !== "_index.json"), []);
 });
 
 test("an events-only gc records a batch with zero tasks", () => {
@@ -242,7 +242,7 @@ test("an events-only gc records a batch with zero tasks", () => {
   assert.ok(result.archivedEventsBytes > 0);
   assert.equal(result.keptTasks, 1);
   assert.equal(result.batch.tasks, 0);
-  assert.equal(git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).trim(), pending);
+  assert.deepEqual(git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter((name) => Boolean(name) && name !== "_index.json"), [pending]);
 });
 
 test("gc deletes run refs and task announcements, keeps live leases, and packs refs", () => {

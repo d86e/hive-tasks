@@ -210,7 +210,7 @@ test("the board lives in one tree ref", () => {
   add(dir, ["--title", "two"]);
   const refs = git(dir, ["for-each-ref", "refs/hive/v1/tasks", "--format=%(refname)"]);
   assert.equal(refs, "refs/hive/v1/tasks");
-  const entries = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n");
+  const entries = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).split("\n").filter((name) => name !== "" && name !== "_index.json");
   assert.equal(entries.length, 2);
 });
 

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
-import { DEFAULT_PAGE_LIMIT, cleanupStaleTempIndexes, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
+import { DEFAULT_PAGE_LIMIT, cleanupStaleTempIndexes, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readThinIndex, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
 import { create, isDraft, isReady, isReclaimable, isSuperseded, normalizeEffort, normalizeModel, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
@@ -60,6 +60,9 @@ const USAGE = [
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
   "  hive-tasks claim <id> --agent A [--ttl 5m]       card CAS, then announce scope paths",
+  "  hive-tasks claim-many --agent A --ids id,id,... [--ttl 5m] [--json]",
+  "                                                   claim several cards in one board CAS;",
+  "                                                   already-claimed ids are skipped",
   "  hive-tasks renew <id> [--ttl 5m]                 extend a claim",
   "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction;",
   "                                                   every entry needs acceptance unless draft: true",
@@ -95,7 +98,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false, archive: false, list: false, before: null, keepEventsMb: null, effort: null, model: null };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false, archive: false, list: false, before: null, keepEventsMb: null, effort: null, model: null, ids: [] };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -140,6 +143,7 @@ function parse(argv) {
     else if (arg === "--keep-events-mb") out.keepEventsMb = value(argv, i++, arg);
     else if (arg === "--effort") out.effort = value(argv, i++, arg);
     else if (arg === "--model") out.model = value(argv, i++, arg);
+    else if (arg === "--ids") out.ids.push(...String(value(argv, i++, arg)).split(/[,\s]+/).filter(Boolean));
     else if (arg === "--title") out.title = value(argv, i++, arg);
     else if (arg === "--goal") out.goal = value(argv, i++, arg);
     else if (arg === "--priority") out.priority = Number(value(argv, i++, arg));
@@ -433,6 +437,34 @@ function alignedCards(repo, rows) {
     good.push(card);
   }
   return { cards: good, skipped };
+}
+
+/** Does a thin-index row still describe this card? */
+function thinRowMatchesCard(row, card) {
+  return Boolean(card)
+    && row.state === card.state
+    && row.role === (typeof card.role === "string" ? card.role : "")
+    && row.priority === (Number.isFinite(card.priority) ? card.priority : 0)
+    && row.updatedAt === (card.updatedAt || card.stateChangedAt || card.createdAt || "")
+    && row.effort === (typeof card.effort === "string" ? card.effort : "");
+}
+
+/**
+ * Cards loaded through the in-tree thin index, all in one git cat-file batch.
+ * Returns null when the index is missing or stale (a card disagrees with its
+ * row), so callers fall back to the older whole-board path.
+ */
+function readThinCards(repo) {
+  const thin = readThinIndex(repo);
+  if (!thin) return null;
+  const cards = readTasksByIdsAligned(repo, thin.entries.map((entry) => entry.id));
+  if (cards.length !== thin.entries.length) return null;
+  for (let index = 0; index < thin.entries.length; index += 1) {
+    const card = cards[index];
+    if (!card || card.id !== thin.entries[index].id) return null;
+    if (!thinRowMatchesCard(thin.entries[index], card)) return null;
+  }
+  return { thin, cards };
 }
 
 /**
@@ -991,7 +1023,10 @@ function run(argv) {
       process.stdout.write("\n" + page.items.length + " of " + page.total + " tasks" + (page.hasMore ? "; next cursor: " + page.cursor : "") + (page.skipped > 0 ? "; skipped " + page.skipped : "") + "\n");
       return;
     }
-    const tasks = board(repo);
+    // Prefer the thin in-tree index: it narrows the batch read to the rows list
+    // needs; a missing/stale index falls back to the whole board.
+    const thinView = readThinCards(repo);
+    const tasks = thinView ? thinView.cards : board(repo);
     const selected = tasks
       .filter((task) => (!options.state || task.state === options.state) && matchesRole(task, options.role))
       .sort(order);
@@ -1003,6 +1038,24 @@ function run(argv) {
   }
 
   if (command === "ready") {
+    // Prefer the thin in-tree index: pending/claimed rows are loaded in one batch
+    // and the dependency states come from the rows; stale or missing falls back.
+    const thinReady = readThinCards(repo);
+    if (thinReady) {
+      const byIdMap = new Map(thinReady.thin.entries.map((entry) => [entry.id, { state: entry.state }]));
+      for (const card of thinReady.cards) byIdMap.set(card.id, card);
+      const free = readMode(repo) === "free";
+      const readyCards = thinReady.cards
+        .filter((card) => matchesRole(card, options.role) && isReady(card, byIdMap, { modeFree: free }))
+        .sort(order);
+      const limited = options.limit ? readyCards.slice(0, options.limit) : readyCards;
+      if (options.json) {
+        return process.stdout.write(JSON.stringify(limited.map((task) => ({ ...viewTask(task), readyRole: stageRole(task) })), null, 2) + "\n");
+      }
+      if (limited.length === 0) return process.stdout.write("Nothing ready.\n");
+      for (const task of limited) printListLine(task);
+      return;
+    }
     // Ready is index-backed: dependencies, flags, stage readiness and the queue
     // order come from the compact rows; only the returned cards are parsed.
     let rows = readyEntries(readableIndex(repo), { modeFree: readMode(repo) === "free" });
@@ -1055,6 +1108,75 @@ function run(argv) {
     const resolved = resolveRole(repo, active, isStaged(task) ? task.stage : {});
     const lines = ["role-source: " + resolved.source + " (adapter " + resolved.adapter + ", model " + (resolved.model || "-") + ")"];
     return printTask(task, options.json, { roleSource: resolved.source, roleResolved: resolved }, lines);
+  }
+
+  if (command === "claim-many") {
+    const agent = identity(repo, options.agent);
+    const ttlMs = parseTtl(options.ttl);
+    const ids = [...new Set(options.ids)];
+    if (ids.length === 0) fail("claim-many needs --ids id,id,...", 2);
+    let claimedCards = [];
+    let outcomes = [];
+    let result;
+    try {
+      result = mutate(repo, (tasks) => {
+        const map = byId(tasks);
+        const claimed = [];
+        const rows = [];
+        for (const id of ids) {
+          const task = map.get(id);
+          if (!task) { rows.push({ id, status: "skipped", reason: "no such task" }); continue; }
+          if (isDraft(task)) { rows.push({ id, status: "skipped", reason: draftClaimMessage(id) }); continue; }
+          if (isSuperseded(task)) { rows.push({ id, status: "skipped", reason: supersededClaimMessage(task) }); continue; }
+          const canReclaim = isReclaimable(task);
+          if (task.state !== "pending" && !canReclaim) {
+            rows.push({ id, status: "skipped", reason: "task " + id + " is " + task.state });
+            continue;
+          }
+          if (isStaged(task) && task.stageState !== "pending" && !(task.stageState === "claimed" && canReclaim)) {
+            rows.push({ id, status: "skipped", reason: "task " + id + " stage " + task.stage + " is " + task.stageState });
+            continue;
+          }
+          if (!isReady(task, map, { modeFree: true })) {
+            rows.push({ id, status: "skipped", reason: "not ready (dependencies or mode)" });
+            continue;
+          }
+          const next = transition(task, "claimed", {
+            owner: agent,
+            attempt: (task.attempt || 0) + 1,
+            reason: null,
+            claimedUntil: new Date(Date.now() + ttlMs).toISOString(),
+            ...stageStatePatch(task, "claimed"),
+          });
+          claimed.push(next);
+          map.set(id, next);
+          rows.push({ id, status: "claimed" });
+        }
+        claimedCards = claimed;
+        outcomes = rows;
+        if (claimed.length === 0) return null;
+        const claimedById = new Map(claimed.map((task) => [task.id, task]));
+        return tasks.map((task) => claimedById.get(task.id) || task);
+      });
+    } catch (error) {
+      fail(error.message, 2);
+    }
+    if (!result.ok) fail("could not claim the requested tasks (task board write contention; retry)", 1);
+    for (const task of claimedCards) {
+      claimLeases(repo, { paths: task.scope, agent, ttlMs, taskId: task.id });
+      publishPresence(repo, { agent, task, state: "working", files: task.scope });
+      append(repo, { actor: eventActor(agent), kind: "task_claim", task: task.id, attempt: task.attempt, stage: isStaged(task) ? task.stage : undefined });
+    }
+    const claimedById = new Map(claimedCards.map((task) => [task.id, task]));
+    const results = outcomes.map((row) => row.status === "claimed" ? { id: row.id, status: "claimed", task: viewTask(claimedById.get(row.id)) } : row);
+    if (options.json) {
+      return process.stdout.write(JSON.stringify({ results, claimed: claimedCards.map((task) => task.id), skipped: outcomes.filter((row) => row.status === "skipped").map((row) => ({ id: row.id, reason: row.reason })) }, null, 2) + "\n");
+    }
+    for (const row of results) {
+      process.stdout.write(row.id.padEnd(34) + (row.status === "claimed" ? "claimed" : "skipped: " + row.reason) + "\n");
+    }
+    process.stdout.write("\nclaimed " + claimedCards.length + " of " + ids.length + " task(s)\n");
+    return;
   }
 
   if (command === "claim") {

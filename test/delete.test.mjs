@@ -17,7 +17,7 @@ function events(dir) {
 
 function treeEntries(dir) {
   const raw = git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]);
-  return raw ? raw.split("\n").filter(Boolean) : [];
+  return raw ? raw.split("\n").filter((name) => Boolean(name) && name !== "_index.json") : [];
 }
 
 function byId(dir, id) {

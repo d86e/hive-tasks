@@ -20,6 +20,29 @@ All notable changes to this project are documented here. The format follows
 
 - npm: `hive-tasks@1.14.1` on 2026-12-08.
 
+## [1.15.0] - 2026-12-08
+
+### Added
+
+- A thin index `_index.json` lives inside the task tree (one row per card: id, state,
+  role, priority, updatedAt, effort). Every board write rebuilds it in the same tree, so
+  the CAS commits cards and index together and a failed CAS leaves the previous tree and
+  index untouched. `list` and `ready` read it first and batch-read the cards they need,
+  falling back to the card blobs when it is missing, malformed, stale or has a
+  mismatched id set.
+- `claim-many --agent A --ids id,id,... [--ttl 5m] [--json]`: claims several cards in
+  one board build/CAS, reports per-id results, and treats already-claimed, unknown,
+  draft/superseded and not-ready ids as `skipped` instead of failing the command.
+- Multi-card reads go through a single `git cat-file --batch`; `list`/`ready`/
+  `claim-many` do not spawn one `git cat-file blob` per card.
+
+### Tests
+
+- `test/thin-index.test.mjs`: index content and sync, list/ready index preference with
+  one batch read, missing/corrupt/stale/id-mismatch fallback, and a failed CAS leaving
+  the previous tree and index untouched.
+- `test/claim-many.test.mjs`: partial success, atomic no-op on a lost CAS, concurrent
+  claim-many single-winner behaviour, one batch read and argument validation.
 ## [1.14.0] - 2026-12-08
 
 ### Added

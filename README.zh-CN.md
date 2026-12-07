@@ -82,6 +82,7 @@ token-tests-ba66                  pending  tester     token tests
 | ready [--limit N] [--role R] [--json] | 依赖已完成的 pending 非草稿、非 superseded 任务，按优先级、再按时间排序 |
 | next [--role R] [--json] | 只给最优的那一个 |
 | claim <id> --agent A [--ttl 5m] | 先 CAS 任务，再把 scope 路径公告到 hive-consensus 公告看板 |
+| claim-many --agent A --ids id,id,... [--ttl 5m] [--json] | 一次写板 CAS 认领多张卡；已被认领、不存在或未就绪的 id 作为 `skipped` 返回，不算错误 |
 | renew <id> [--ttl 5m] | 续期认领，长任务不会被中途回收 |
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | 完成、释放认领的公告、记录 resultCommit；带阶段的任务会打开下一阶段；--verify 先跑当前阶段的验收 |
 | plan --file plan.json | 一次事务创建整棵依赖树；entry 可带 title、key、acceptance（或 "draft": true）、role、scope、after、priority、tags、goal 和 stages |
@@ -191,6 +192,10 @@ $ hive-tasks counts --json
    作为 overlap 返回；
 3. done、fail、reopen 和 rm --force 释放这次认领自己写的公告（retry 只接受 failed 任务，
    它的认领已由 fail 释放）。
+
+`claim-many --agent A --ids a,b,c [--ttl 5m]` 对多张卡执行同样的 CAS：一次内存计算、一棵新树提交，
+成功后逐个公告。已被认领、不存在、draft/superseded 或未就绪的 id 作为 `skipped` 返回（命令仍
+exit 0）；板 CAS 丢失时整个命令 exit 1 且不改动任何东西。`--json` 返回 `{ results, claimed, skipped }`。
 
 公告永远不拒绝任务：两个智能体可以同时持有 scope 重叠的两个任务，队列本来就该允许这种
 情况。真正撞车的改动由 merge-on-commit 在提交时合并；**任务是权威，公告是看板上的可见性**。
@@ -405,6 +410,17 @@ args, stage }）里，并附带 roleSource，runner / supervisor 可以直接消
 | [merge-on-commit](https://github.com/d86e/merge-on-commit) | 没有人的改动被丢掉 |
 | [hive-consensus](https://github.com/d86e/hive-consensus) | 谁在干什么、我能不能碰这个 |
 | hive-tasks | 还剩什么、什么顺序、做完了没有 |
+
+## 看板读取与瘦索引
+
+任务树本身带一个瘦索引 `_index.json`：每张卡一行，字段为 `id`、`state`、`role`、
+`priority`、`updatedAt`、`effort`。每次写板都用同一个 `write-tree` 原子重建它，所以 ref 的
+CAS 会同时提交任务与索引；CAS 失败时留的是上一棵树和它的索引，绝不会留下未落库任务集的索引。
+
+`list` 和 `ready` 优先读该索引（一次 blob 读取 + 一次 `git cat-file --batch` 取需要的卡片）。
+索引缺失、损坏、过期或 id 集合与树不一致时回退读取卡片 blob，且卡片 blob 永远覆盖过期的索引行。
+分页 `list`、`counts` 和 `stats` 仍使用更丰富的派生缓存 `refs/hive/v1/tasks-index` 做
+stateChangedAt 排序和看板统计；`ready` 在树内索引不可用时回退到该缓存。
 
 ## 设计
 

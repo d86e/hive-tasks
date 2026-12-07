@@ -29,6 +29,14 @@ The whole board is one git tree, behind one ref:
 and dashes, at most 32 characters) followed by a 4-hex-character random suffix, so at
 most 37 characters (for example auth-token-a1b2). It is immutable once created.
 
+The tree also stores a thin index at `_index.json` (not a card): one JSON object
+`{ v: 1, entries: [{ id, state, role, priority, updatedAt, effort }] }`. Every board
+write rebuilds it in the same `write-tree` as the cards, so the ref CAS atomically
+commits the task set and its index; a failed CAS leaves the previous tree and index,
+never an index for a set that did not land. `list` and `ready` read it first and then
+batch-read the cards they need; a missing, malformed, stale or id-mismatched index
+falls back to the card blobs, and the blobs are always the truth.
+
 Why a tree and not one ref per task:
 
 - a mutation reads the tree, replaces one entry, writes a new tree and moves the ref
@@ -387,7 +395,8 @@ see the same order; the claim CAS still gives exactly one winner per task.
     hive-tasks init
     hive-tasks add --title T (--acceptance CMD | --draft) [--role R] [--scope P]...
                    [--after ID]... [--goal G] [--review-of ID] [--tag T]...
-                   [--priority N] [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]
+                   [--priority N] [--effort none|off|low|medium|high|max] [--model M]
+                   [--stage ROLE[:ACCEPTANCE]]... [--stages FILE]
     hive-tasks plan [--file plan.json]        # no --file reads the plan from stdin
     hive-tasks list [--json] [--state S] [--role R] [--limit N] [--cursor C]
                    [--include-superseded]
@@ -399,10 +408,12 @@ see the same order; the claim CAS still gives exactly one winner per task.
     hive-tasks next [--role R] [--json]      # the single best candidate, or null
     hive-tasks show <id> [--json]            # task plus resolved role source
     hive-tasks claim <id> --agent A [--ttl 5m] [--force]
+    hive-tasks claim-many --agent A --ids id,id,... [--ttl 5m] [--json]
     hive-tasks renew <id> [--ttl 5m]
     hive-tasks edit <id> [--title T] [--scope-add P]... [--scope-remove P]...
                    [--acceptance CMD] [--priority N] [--after-set ID,ID]
                    [--tag +T|-T]... [--role R]
+                   [--effort none|off|low|medium|high|max] [--model M]
     hive-tasks split <id> --into '<json array>' [--keep] [--reason R] [--json]
     hive-tasks supersede <id> --reason R [--replaced-by ID]
     hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]
@@ -465,6 +476,14 @@ exactly one card blob.
 flags, stage readiness, reclaim expiry and the queue order come from the index rows, and
 only the cards returned to the caller are parsed. `reindex [--json]` rebuilds and persists
 the derived cache explicitly.
+
+`claim-many --agent A --ids id,id,... [--ttl 5m]` claims several cards in one board
+mutation: every requested id is evaluated against the same board snapshot, the claimable
+ones are transitioned in memory and committed in one tree CAS, then each claim is
+announced. Already-claimed, unknown, draft/superseded and not-ready ids are reported as
+`skipped` (exit 0); a lost CAS fails the whole command (exit 1) and writes nothing.
+`--json` returns `{ results, claimed, skipped }` where results preserves the requested
+order and claimed entries carry the claimed card.
 
 claim couples the task with the hive-consensus announcement board, task first:
 

@@ -20,6 +20,9 @@ export const TASKS_REF = "refs/hive/v1/tasks";
  */
 export const TASKS_INDEX_REF = "refs/hive/v1/tasks-index";
 export const INDEX_VERSION = 2;
+/** Thin index stored inside the task tree itself; it is not a separate ref. */
+export const TASK_INDEX_PATH = "_index.json";
+export const THIN_INDEX_VERSION = 1;
 export const DEFAULT_PAGE_LIMIT = 50;
 export const ENTRY_LENGTH = 11;
 export const ROW = Object.freeze({
@@ -104,14 +107,14 @@ function readTreeTasks(repo, tree) {
     if (text === null) continue;
     let value = null;
     try { value = JSON.parse(text); } catch { value = null; }
-    if (value) rows.push({ id: tree[index].id, value });
+    if (value && tree[index].id !== TASK_INDEX_PATH) rows.push({ id: tree[index].id, value });
   }
   return rows;
 }
 
 /** [{ id, blobSha }] for the current task tree; [] when the ref is missing. */
 export function readTasksTree(repo) {
-  return readTree(repo, refSha(repo));
+  return readTree(repo, refSha(repo)).filter((entry) => entry.id !== TASK_INDEX_PATH);
 }
 
 /**
@@ -131,6 +134,61 @@ export function buildTreeFromEntries(repo, entries) {
   } finally {
     removeTempIndex(indexFile);
   }
+}
+
+function thinEntry(task) {
+  return {
+    id: task.id,
+    state: task.state,
+    role: typeof task.role === "string" ? task.role : "",
+    priority: Number.isFinite(task.priority) ? task.priority : 0,
+    updatedAt: task.updatedAt || task.stateChangedAt || task.createdAt || "",
+    effort: typeof task.effort === "string" ? task.effort : "",
+  };
+}
+
+/**
+ * The thin index written into the task tree: one row per card with the fields
+ * list/ready need for filtering and ordering. It is rebuilt atomically with
+ * every board write, so a failed CAS leaves the previous tree (and index) in
+ * place and never leaves an index for a task set that did not land.
+ */
+export function buildThinIndex(tasks) {
+  const entries = tasks.slice().sort((left, right) => String(left.id).localeCompare(String(right.id))).map(thinEntry);
+  return { v: THIN_INDEX_VERSION, entries };
+}
+
+/**
+ * Read and validate _index.json from the current task tree. Returns null when
+ * the index is missing, unreadable, malformed or its id set does not match the
+ * tree; callers then fall back to reading the card blobs.
+ */
+export function readThinIndex(repo) {
+  const treeSha = refSha(repo);
+  if (!treeSha) return null;
+  const tree = readTree(repo, treeSha);
+  const indexEntry = tree.find((entry) => entry.id === TASK_INDEX_PATH);
+  if (!indexEntry) return null;
+  const blob = git(["cat-file", "blob", treeSha + ":" + TASK_INDEX_PATH], { cwd: repo.top, allowFail: true });
+  if (blob.status !== 0) return null;
+  let parsed;
+  try { parsed = JSON.parse(blob.stdout); } catch { return null; }
+  if (!parsed || parsed.v !== THIN_INDEX_VERSION || !Array.isArray(parsed.entries)) return null;
+  const names = tree.filter((entry) => entry.id !== TASK_INDEX_PATH).map((entry) => entry.id).sort();
+  const entries = [];
+  const seen = new Set();
+  for (const entry of parsed.entries) {
+    if (!entry || typeof entry.id !== "string" || seen.has(entry.id)) return null;
+    if (!STATES.has(entry.state)) return null;
+    if (typeof entry.role !== "string" || !Number.isFinite(entry.priority)) return null;
+    if (typeof entry.updatedAt !== "string" || typeof entry.effort !== "string") return null;
+    seen.add(entry.id);
+    entries.push(entry);
+  }
+  const ids = entries.map((entry) => entry.id).sort();
+  if (ids.length !== names.length) return null;
+  for (let index = 0; index < ids.length; index += 1) if (ids[index] !== names[index]) return null;
+  return { entries, byId: new Map(entries.map((entry) => [entry.id, entry])), treeSha, tree };
 }
 
 /** [{ id, value }] from the task tree. An absent ref is an empty board. */
@@ -516,6 +574,8 @@ function write(repo, tasks, expectedSha) {
       const blob = hashBlob(repo, task);
       git(["update-index", "--add", "--cacheinfo", "100644," + blob + "," + task.id], { cwd: repo.top, env });
     }
+    const indexBlob = hashBlob(repo, buildThinIndex(tasks));
+    git(["update-index", "--add", "--cacheinfo", "100644," + indexBlob + "," + TASK_INDEX_PATH], { cwd: repo.top, env });
     const tree = out(["write-tree"], { cwd: repo.top, env });
     const update = git(["update-ref", TASKS_REF, tree, expectedSha || "0".repeat(tree.length)], {
       cwd: repo.top,

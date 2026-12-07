@@ -83,6 +83,7 @@ token-tests-ba66                  pending  tester     token tests
 | ready [--limit N] [--role R] [--json] | pending, non-draft, non-superseded tasks whose dependencies are done, ordered by priority then age |
 | next [--role R] [--json] | the single best candidate |
 | claim <id> --agent A [--ttl 5m] | task CAS, then announce the scope paths on the hive-consensus board |
+| claim-many --agent A --ids id,id,... [--ttl 5m] [--json] | claim several cards in one board CAS; already-claimed, unknown or not-ready ids come back as `skipped`, not errors |
 | renew <id> [--ttl 5m] | extend a claim so a long but healthy run is not recovered mid-flight |
 | done <id> [--sha S] [--verdict pass\|fail] [--verify] | finish, release the claim's announcements, record resultCommit; on a staged task it opens the next stage; --verify runs the current stage acceptance first |
 | plan --file plan.json | create a whole dependency tree in one transaction; entries take title, key, acceptance (or "draft": true), role, scope, after, priority, tags, goal and stages |
@@ -205,6 +206,12 @@ no longer scans every task.
    announcement wins and a live announcement by another agent is reported as an
    overlap;
 3. done, fail, reopen and rm --force release the announcements their claim owns.
+
+`claim-many --agent A --ids a,b,c [--ttl 5m]` performs the same CAS for several cards at
+once: every claimable id is computed in one pass and committed in one new tree, then each
+claim is announced. Already-claimed, unknown, draft/superseded or not-ready ids are
+reported as `skipped` (the command still exits 0); if the board CAS is lost the whole
+command exits 1 and changes nothing. `--json` returns `{ results, claimed, skipped }`.
 
 Announcements never refuse a task: two agents may hold two tasks whose scope overlaps,
 which is exactly what the queue must allow. merge-on-commit reconciles the two edits at
@@ -447,6 +454,21 @@ claim never refuses a task because its role is not configured.
 | [merge-on-commit](https://github.com/d86e/merge-on-commit) | nobody lost their changes |
 | [hive-consensus](https://github.com/d86e/hive-consensus) | who is doing what, may I touch this |
 | hive-tasks | what is left, in which order, is it done |
+
+## Board reads and the thin index
+
+The task tree itself carries a thin index at `_index.json`: one row per card with
+`id`, `state`, `role`, `priority`, `updatedAt` and `effort`. Every board write rebuilds
+it in the same `write-tree` as the cards, so the ref CAS commits tasks and index
+together; a failed CAS leaves the previous tree and its index untouched, never an index
+for a task set that did not land.
+
+`list` and `ready` read that index first (one blob read, then one `git cat-file --batch`
+for the cards they need). A missing, malformed, stale or id-mismatched index falls back
+to reading the card blobs directly, and the card blobs always win over a stale row. The
+paginated `list`, `counts` and `stats` still use the richer derived
+`refs/hive/v1/tasks-index` cache for stateChangedAt ordering and board totals; `ready`
+falls back to it when the in-tree index is unavailable.
 
 ## Design
 
