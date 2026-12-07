@@ -50,6 +50,10 @@ All notable changes to this project are documented here. The format follows
 - `test/gc.test.mjs`: batch ownership and index mapping, transitive dependency
   protection, claimed refusal with no side effects, ref/index integrity, readable
   rotated events, idempotency, `--list`, events-only batches and flag validation.
+### Published
+
+- npm: `hive-tasks@1.13.0` on 2026-12-08.
+
 ## [1.11.1] - 2026-12-06
 
 ### Fixed
