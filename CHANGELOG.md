@@ -16,6 +16,10 @@ All notable changes to this project are documented here. The format follows
 
 - Terminology unified on "task" (docs, CLI help and error messages no longer say
   card), with the split wording smoothed to match. No code or behavior change.
+### Published
+
+- npm: `hive-tasks@1.14.1` on 2026-12-08.
+
 ## [1.14.0] - 2026-12-08
 
 ### Added
