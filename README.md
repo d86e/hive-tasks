@@ -92,11 +92,12 @@ token-tests-ba66                  pending  tester     token tests
 | rm <id> [--force] [--json] | delete a pending/failed/done task; a claimed task is refused (exit 2) unless --force, which releases its announcements first |
 | counts [--json] | live per-state counts, `live`, the superseded count and the oldest pending task, from the lightweight index |
 | reindex [--json] | rebuild and persist the derived task index; read commands never write it |
+| gc --archive --before ISO [--keep-events-mb N] [--json], gc --list [--json] | archive settled history into write-once batch refs and rotate the event log; refuses while a task is claimed |
 | stats [--json] | counts by state and role, plus the oldest pending task (index-backed) |
 
-Exit codes: 0 success, 1 internal error, 2 refused (already claimed, wrong state, unknown
-task, dependency missing, mode freeze, invalid stage chain, missing --acceptance, draft
-claim).
+Exit codes: 0 success, 1 internal error (including a `gc --archive` refused while a task
+is claimed), 2 refused (already claimed, wrong state, unknown task, dependency missing,
+mode freeze, invalid stage chain, missing --acceptance, draft claim, invalid gc flags).
 
 ## Timestamps
 
@@ -249,6 +250,33 @@ $ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2, owner agent-B
 
 A long but healthy run calls renew to keep its claim.
 
+## Archiving old tasks
+
+`gc --archive --before <ISO-8601> [--keep-events-mb N] [--json]` moves settled history out
+of the live board. A task is archivable when it is terminal (done, failed, or the
+superseded flag), its last lane change is older than `--before`, and no task that stays on
+the board references it in `after` or `reviewOf`; dependency protection is transitive.
+
+~~~bash
+$ hive-tasks gc --archive --before 2026-11-01T00:00:00Z --json
+{ "archivedTasks": 42, "archivedEventsBytes": 1048576, "keptTasks": 17,
+  "batch": { "ref": "refs/hive/v1/archive/2026-12-07T15-45-50-829Z", ... } }
+~~~
+
+- the selected task blobs become one write-once tree at
+  `refs/hive/v1/archive/<utc-timestamp>` and are removed from `refs/hive/v1/tasks`;
+- `refs/hive/v1/archive-index` maps every archived id to `{ ref, path }` so an archived
+  task can be read later with `git cat-file blob <ref>:<id>`;
+- the command refuses (exit 1) while any task is claimed: pause the runner, then release
+  or reopen the claim before archiving;
+- `--keep-events-mb N` (default 4) keeps the newest N MiB of `.hive/events.jsonl`; older
+  complete lines are gzip-compressed into the same batch as `events.jsonl.gz` and the
+  live log is rewritten atomically, so it cannot grow without bound;
+- `archivedEventsBytes` counts the event-log bytes moved out, `keptTasks` is the board
+  size after the run; a second run with the same cutoff creates no batch (idempotent);
+- `gc --list [--json]` lists the batches.
+
+## Deleting a task
 ## Deleting a task
 
 Remove a task that should not stay on the board:

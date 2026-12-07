@@ -109,6 +109,30 @@ function readTreeTasks(repo, tree) {
   return rows;
 }
 
+/** [{ id, blobSha }] for the current task tree; [] when the ref is missing. */
+export function readTasksTree(repo) {
+  return readTree(repo, refSha(repo));
+}
+
+/**
+ * Build a tree object from [path, blobSha] entries. Uses a temp Git index under
+ * os.tmpdir() (same cleanup rules as board writes), then lets git write the tree.
+ */
+export function buildTreeFromEntries(repo, entries) {
+  const indexFile = tempIndexPath();
+  const env = { GIT_INDEX_FILE: indexFile };
+  try {
+    git(["read-tree", "--empty"], { cwd: repo.top, env });
+    if (entries.length > 0) {
+      const info = entries.map((entry) => "100644 " + entry.blobSha + "\t" + entry.path).join("\n") + "\n";
+      git(["update-index", "--index-info"], { cwd: repo.top, env, input: info });
+    }
+    return out(["write-tree"], { cwd: repo.top, env });
+  } finally {
+    removeTempIndex(indexFile);
+  }
+}
+
 /** [{ id, value }] from the task tree. An absent ref is an empty board. */
 export function listRaw(repo) {
   const sha = refSha(repo);

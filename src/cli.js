@@ -22,6 +22,7 @@ import {
 import { resolveRole } from "./role.js";
 import { addVerdict, claimLeases, listLeases, parseTtl, readMode, releaseLeases, toKey } from "./lease.js";
 import { append } from "./events.js";
+import { gcArchive, listArchiveBatches, parseBefore, parseKeepEventsBytes } from "./archive.js";
 
 const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -49,6 +50,10 @@ const USAGE = [
   "  hive-tasks reindex [--json]                      rebuild the derived task index; read commands",
   "                                                   never write it (a missing/stale index is",
   "                                                   served from the task tree for that command)",
+  "  hive-tasks gc [--archive --before ISO [--keep-events-mb N] | --list] [--json]",
+  "                                                   archive terminal, unreferenced, old tasks",
+  "                                                   and compress the part of .hive/events.jsonl",
+  "                                                   older than the retained tail",
   "  hive-tasks show <id> [--json]                    card plus the resolved role source",
   "  hive-tasks ready [--json] [--limit N] [--role R]",
   "  hive-tasks next [--role R] [--json]              the single best candidate",
@@ -88,7 +93,7 @@ function value(argv, index, flag) {
 }
 
 function parse(argv) {
-  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false };
+  const out = { args: [], scopes: [], scopeAdd: [], scopeRemove: [], after: [], afterSet: null, tags: [], stageArgs: [], into: [], json: false, keep: false, reason: null, agent: null, ttl: null, verdict: null, sha: null, state: null, role: null, limit: null, limitToken: null, cursor: null, cursorToken: null, includeSuperseded: false, title: null, goal: null, priority: null, force: false, acceptance: null, verify: false, file: null, stagesFile: null, reviewOf: null, replacedBy: null, supersedeFlag: null, draft: false, archive: false, list: false, before: null, keepEventsMb: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") out.json = true;
@@ -127,6 +132,10 @@ function parse(argv) {
       out.cursorToken = raw;
       out.cursor = Number(raw);
     } else if (arg === "--include-superseded") out.includeSuperseded = true;
+    else if (arg === "--archive") out.archive = true;
+    else if (arg === "--list") out.list = true;
+    else if (arg === "--before") out.before = value(argv, i++, arg);
+    else if (arg === "--keep-events-mb") out.keepEventsMb = value(argv, i++, arg);
     else if (arg === "--title") out.title = value(argv, i++, arg);
     else if (arg === "--goal") out.goal = value(argv, i++, arg);
     else if (arg === "--priority") out.priority = Number(value(argv, i++, arg));
@@ -503,6 +512,42 @@ function run(argv) {
     if (options.json) return process.stdout.write(JSON.stringify({ tasks: result.tasks, entries: result.entries }, null, 2) + "\n");
     if (result.tasks === null) return process.stdout.write("reindexed: empty board, index removed\n");
     return process.stdout.write("reindexed " + result.entries + " task(s) into refs/hive/v1/tasks-index\n");
+  }
+
+  if (command === "gc") {
+    if (options.list) {
+      const batches = listArchiveBatches(repo);
+      if (options.json) return process.stdout.write(JSON.stringify(batches, null, 2) + "\n");
+      if (batches.length === 0) return process.stdout.write("no archive batches\n");
+      for (const batch of batches) {
+        process.stdout.write(String(batch.ref) + "  tasks=" + (batch.tasks || 0) + "  events=" + (batch.eventsBytes || 0) + (batch.archivedAt ? "  archivedAt=" + batch.archivedAt : "") + "\n");
+      }
+      return;
+    }
+    if (!options.archive) fail("gc needs --archive or --list", 2);
+    if (options.before === null) fail("gc --archive needs --before <ISO-8601>", 2);
+    let before;
+    try { before = parseBefore(options.before); } catch (error) { fail(error.message, 2); }
+    let keepEventsBytes;
+    try { keepEventsBytes = parseKeepEventsBytes(options.keepEventsMb); } catch (error) { fail(error.message, 2); }
+    let result;
+    try {
+      result = gcArchive(repo, { before, keepEventsBytes });
+    } catch (error) {
+      fail("could not gc: " + (error && error.message ? error.message : String(error)), 1);
+    }
+    if (!result.ok) {
+      if (result.code === "claimed") {
+        const shown = result.claimed.slice(0, 3).join(", ") + (result.claimed.length > 3 ? ", ..." : "");
+        fail("refusing to gc while " + result.claimed.length + " task(s) are claimed (" + shown + "); pause the runner and release or reopen them first", 1);
+      }
+      fail("could not gc: the task board kept changing; retry", 1);
+    }
+    const payload = { archivedTasks: result.archivedTasks, archivedEventsBytes: result.archivedEventsBytes, keptTasks: result.keptTasks, batch: result.batch };
+    if (options.json) return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+    process.stdout.write("archived " + result.archivedTasks + " task(s); archived events: " + result.archivedEventsBytes + " byte(s); kept " + result.keptTasks + " task(s)\n");
+    if (result.batch) process.stdout.write("batch: " + result.batch.ref + "\n");
+    return;
   }
 
   if (command === "plan") {

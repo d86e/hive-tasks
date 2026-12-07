@@ -91,10 +91,12 @@ token-tests-ba66                  pending  tester     token tests
 | rm <id> [--force] [--json] | 删除 pending/failed/done 的任务；claimed 的任务默认拒绝（退出码 2），加 --force 会先释放公告再删 |
 | counts [--json] | 各状态存活计数、`live`、superseded 计数和最老 pending 任务，来自轻量索引 |
 | reindex [--json] | 重建并持久化派生任务索引；只读命令永远不写它 |
+| gc --archive --before ISO [--keep-events-mb N] [--json]，gc --list [--json] | 把已终结的历史归档到一次性批次 ref 并轮转事件日志；有 claimed 任务时拒绝 |
 | stats [--json] | 按状态和角色计数，外加最老的 pending 任务；superseded 单独计数（同样走索引） |
 
-退出码：0 成功，1 内部错误，2 被拒（已被认领、状态不对、任务不存在、依赖缺失、
-模式 freeze、阶段链非法、缺 --acceptance、认领草稿任务）。
+退出码：0 成功，1 内部错误（包括有 claimed 任务时 `gc --archive` 的拒绝），2 被拒（已被认领、
+状态不对、任务不存在、依赖缺失、模式 freeze、阶段链非法、缺 --acceptance、认领草稿任务、
+gc 参数非法）。
 
 ## 时间戳
 
@@ -229,6 +231,30 @@ $ hive-tasks claim slow-task-1a2b --agent agent-B     # attempt 2，owner agent-
 
 跑得久的健康任务用 renew 续期。
 
+## 归档旧任务
+
+`gc --archive --before <ISO-8601> [--keep-events-mb N] [--json]` 把已终结的历史移出活跃看板。
+任务满足以下条件才可归档：终态（done、failed 或带 superseded 标记）、最后一次 lane 变更早于
+`--before`、且没有被任何留在看板上的任务通过 `after` 或 `reviewOf` 引用（依赖保护是可传递的）。
+
+~~~bash
+$ hive-tasks gc --archive --before 2026-11-01T00:00:00Z --json
+{ "archivedTasks": 42, "archivedEventsBytes": 1048576, "keptTasks": 17,
+  "batch": { "ref": "refs/hive/v1/archive/2026-12-07T15-45-50-829Z", ... } }
+~~~
+
+- 被选中的任务 blob 组成一个一次性 tree 放在 `refs/hive/v1/archive/<utc-时间戳>`，并从
+  `refs/hive/v1/tasks` 移除；
+- `refs/hive/v1/archive-index` 记录 id -> `{ ref, path }`，之后可用
+  `git cat-file blob <ref>:<id>` 读回归档任务；
+- 只要存在 claimed 任务就拒绝（exit 1）：先暂停 runner，释放或 reopen 这些认领再归档；
+- `--keep-events-mb N`（默认 4）保留 `.hive/events.jsonl` 最新 N MiB，更旧且完整的行 gzip 压进
+  同一批次 `events.jsonl.gz`，活跃日志原子重写，因此不会无限增长；
+- `archivedEventsBytes` 是移出的事件日志字节数（未压缩），`keptTasks` 是执行后看板大小；同一
+  cutoff 再跑一次不会产生新批次（幂等）；
+- `gc --list [--json]` 列出批次。
+
+## 删除任务
 ## 删除任务
 
 不再需要的任务可以删掉：

@@ -75,6 +75,20 @@ cache explicitly. Before using a cached index the reader validates the row shape
 unique and present in the pinned tree, and the state/role types; invalid rows are
 discarded and rebuilt rather than trusted.
 
+Archive batches are separate write-once refs, never the live board:
+
+    refs/hive/v1/archive/<utc-timestamp>  -> tree of archived task blobs, plus an
+                                             optional events.jsonl.gz blob
+    refs/hive/v1/archive-index            -> blob { v: 1, batches: [...],
+                                                       tasks: { id: { ref, path } } }
+
+The batch tree is self-contained: each archived task is still a normal task blob at its
+id, so `git cat-file blob <ref>:<id>` reads it. The index maps every archived id to the
+batch ref and the blob path, and carries batch metadata (ref, tree, archivedAt, tasks,
+ eventsPath, eventsBytes, eventsOriginalBytes) for `gc --list`. Archive refs are never
+moved or rewritten; a retried gc that loses the board CAS deletes its unindexed batch ref
+instead of leaving a half-archived task.
+
 ## 3. Task blob
 
 ```json
@@ -375,6 +389,8 @@ see the same order; the claim CAS still gives exactly one winner per task.
                    [--include-superseded]
     hive-tasks counts [--json]
     hive-tasks reindex [--json]
+    hive-tasks gc --archive --before ISO [--keep-events-mb N] [--json]
+    hive-tasks gc --list [--json]
     hive-tasks ready [--json] [--limit N] [--role R]
     hive-tasks next [--role R] [--json]      # the single best candidate, or null
     hive-tasks show <id> [--json]            # task plus resolved role source
@@ -499,6 +515,27 @@ its lane (section 3.3). It is refused when the task is already superseded, and
 --replaced-by must name an existing, different task. The task_supersede event carries the
 reason and, when present, replacedBy.
 
+`gc --archive --before <ISO-8601> [--keep-events-mb N] [--json]` archives settled
+history. A task is archivable when it is terminal (state done or failed, or the
+superseded flag is set), its last lane change (stateChangedAt, falling back to
+updatedAt/createdAt) is older than --before, and no task that stays on the board
+references it through `after` (or `reviewOf`). Protection is a fixpoint: when a
+referencing task is itself protected, the tasks it depends on stay too. The command
+refuses with exit 1 while any task is in state claimed (pause the runner, then release
+or reopen the claim); it validates --before as a strict ISO-8601 instant and
+--keep-events-mb as a non-negative MiB count (default 4), both usage errors are exit 2.
+
+One run is one write-once batch: the selected task blobs are copied into a tree under
+`refs/hive/v1/archive/<utc-timestamp>`, the task ref is moved with compare-and-swap to
+remove those ids, `refs/hive/v1/archive-index` records id -> { ref, path }, and the
+event log is rotated: everything older than the retained `--keep-events-mb` tail is
+gzip-compressed into the batch tree as `events.jsonl.gz` and the live log is rewritten
+atomically (temp file in .hive/, rename). A second run with the same cutoff is a no-op
+and creates no batch. The JSON output is `{ archivedTasks, archivedEventsBytes,
+keptTasks, batch }`; archivedEventsBytes counts the event-log bytes moved out
+(uncompressed), while batch.eventsBytes is the compressed blob size. `gc --list [--json]`
+lists the batches from the index (and any archive ref the index has not recorded yet).
+
 ## 7. Role resolution (dispatchers)
 
 A dispatcher needs an adapter, a model and a prompt for the role that works a task.
@@ -570,6 +607,12 @@ Stage events are additional lines next to the task event:
 - stage_advanced: the task opened the next stage; carries from and stage.
 - stage_failed: the current stage failed; carries stage and state.
 - stage_rewound: an onFail target took the task back; carries from and stage (the target).
+
+`gc` rotates this file when it grows past the retained tail (`--keep-events-mb`,
+default 4 MiB): the older complete lines are gzipped into the batch archive tree as
+`events.jsonl.gz` and the live file is atomically replaced with the retained tail.
+The live file therefore never grows without bound when gc is run periodically; archived
+lines stay readable from the batch ref.
 
 ## 9. Requirements
 

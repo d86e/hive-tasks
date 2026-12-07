@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-07
+
+### Added
+
+- `gc --archive --before <ISO-8601> [--keep-events-mb N] [--json]`: archive settled
+  history. Terminal tasks (done, failed, superseded) whose last lane change is older than
+  `--before` and that no remaining task references in `after`/`reviewOf` are copied into a
+  write-once tree `refs/hive/v1/archive/<utc-timestamp>` and removed from
+  `refs/hive/v1/tasks`; `refs/hive/v1/archive-index` maps every archived id to
+  `{ ref, path }`. Dependency protection is transitive.
+- The command refuses with exit 1 while any task is claimed (pause the runner, release or
+  reopen the claim first), validates `--before` as a strict ISO-8601 instant and
+  `--keep-events-mb` as a non-negative MiB count.
+- Event-log rotation: older complete lines of `.hive/events.jsonl` are gzip-compressed
+  into the batch as `events.jsonl.gz` and the live log is atomically rewritten, keeping
+  the newest `--keep-events-mb` MiB (default 4). The output is
+  `{ archivedTasks, archivedEventsBytes, keptTasks, batch }`.
+- `gc --list [--json]` lists archive batches.
+
+### Tests
+
+- `test/gc.test.mjs`: batch ownership and index mapping, transitive dependency
+  protection, claimed refusal with no side effects, ref/index integrity, readable
+  rotated events, idempotency, `--list`, events-only batches and flag validation.
 ## [1.11.1] - 2026-12-06
 
 ### Fixed
