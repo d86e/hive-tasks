@@ -27,6 +27,10 @@ All notable changes to this project are documented here. The format follows
 - `test/effort.test.mjs`: add/set and output, absent hints, invalid effort values, edit
   set/keep/empty-no-override plus the task_edit fields, legacy cards without the fields,
   and paginated output.
+### Published
+
+- npm: `hive-tasks@1.14.0` on 2026-12-08.
+
 ## [1.13.0] - 2026-12-07
 
 ### Added
