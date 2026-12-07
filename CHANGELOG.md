@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 
 - README (en + zh): link the gc section to hive `docs/OPERATIONS.md`, the day-two operations map (lesson decay, cross-repo watches).
 
+### Published
+
+- npm: `hive-tasks@1.15.0` on 2026-12-08.
+
 ## [1.14.1] - 2026-12-08
 
 ### Documentation
