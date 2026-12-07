@@ -536,6 +536,15 @@ keptTasks, batch }`; archivedEventsBytes counts the event-log bytes moved out
 (uncompressed), while batch.eventsBytes is the compressed blob size. `gc --list [--json]`
 lists the batches from the index (and any archive ref the index has not recorded yet).
 
+After the batch is durable gc also removes the settled tasks' git-native leftovers: each
+`refs/hive/v1/runs/<id>` is deleted when present, lease announcements under
+`refs/hive/v1/lease/**` whose blob names an archived task are deleted once expired (an
+unexpired lease is kept), and stale `refs/hive/v1/board/**` presence blobs for archived
+ids are dropped. It then runs `git pack-refs --all --prune`. A failing `update-ref -d` is
+recorded in `warnings` and the run continues; a failing pack-refs is a warning only and
+never fails the archive. The JSON output also carries `removedRunRefs`, `packedRefs` and
+`warnings`.
+
 ## 7. Role resolution (dispatchers)
 
 A dispatcher needs an adapter, a model and a prompt for the role that works a task.

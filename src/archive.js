@@ -170,6 +170,57 @@ class ClaimedError extends Error {
 class StaleError extends Error {}
 
 /**
+ * Delete the refs a settled task no longer needs: its run record and expired
+ * lease/board announcements. Failures are recorded and never abort the archive.
+ */
+function cleanupTaskRefs(repo, ids, { now = Date.now() } = {}) {
+  const archived = new Set(ids);
+  const warnings = [];
+  let removedRunRefs = 0;
+  const blobJson = (ref) => {
+    const result = git(["cat-file", "blob", ref], { cwd: repo.top, allowFail: true });
+    if (result.status !== 0) return null;
+    try { return JSON.parse(result.stdout); } catch { return null; }
+  };
+  for (const id of ids) {
+    const ref = "refs/hive/v1/runs/" + id;
+    const exists = git(["rev-parse", "--verify", "--quiet", ref], { cwd: repo.top, allowFail: true });
+    if (exists.status !== 0) continue;
+    const deleted = git(["update-ref", "-d", ref], { cwd: repo.top, allowFail: true });
+    if (deleted.status === 0) removedRunRefs += 1;
+    else warnings.push("could not delete " + ref + ": " + String(deleted.stderr || "").trim());
+  }
+  const listed = git(["for-each-ref", "refs/hive/v1/lease", "refs/hive/v1/board", "--format=%(refname)"], { cwd: repo.top, allowFail: true });
+  if (listed.status === 0) {
+    for (const ref of String(listed.stdout || "").split("\n").filter(Boolean)) {
+      const segments = ref.split("/");
+      const task = blobJson(ref);
+      const taskId = task && typeof task.task === "string" ? task.task : null;
+      const matchesTask = (taskId !== null && archived.has(taskId)) || ids.some((id) => segments.includes(id));
+      if (!matchesTask) continue;
+      // Lease announcements expire; board presence rows carry no expiry and are
+      // stale once the task left the board, so both are removed for archived ids.
+      if (task && typeof task.expiresAt === "string") {
+        const expiresAt = Date.parse(task.expiresAt);
+        if (Number.isFinite(expiresAt) && expiresAt > now) continue;
+      }
+      const deleted = git(["update-ref", "-d", ref], { cwd: repo.top, allowFail: true });
+      if (deleted.status !== 0) warnings.push("could not delete " + ref + ": " + String(deleted.stderr || "").trim());
+    }
+  } else {
+    warnings.push("could not list lease/board refs: " + String(listed.stderr || "").trim());
+  }
+  return { removedRunRefs, warnings };
+}
+
+/** Pack loose refs; a failure is reported as a warning and never aborts gc. */
+function packRefs(repo) {
+  const result = git(["pack-refs", "--all", "--prune"], { cwd: repo.top, allowFail: true });
+  if (result.status === 0) return { ok: true, warnings: [] };
+  return { ok: false, warnings: ["git pack-refs --all --prune failed: " + String(result.stderr || "").trim()] };
+}
+
+/**
  * Archive terminal tasks and rotate the event log.
  *
  * Returns { ok: true, archivedTasks, archivedEventsBytes, keptTasks, batch } or
@@ -186,7 +237,7 @@ export function gcArchive(repo, { before, keepEventsBytes = DEFAULT_KEEP_EVENTS_
     const candidates = selectArchivable(board, before.getTime());
     const planned = planEvents(repo, keepEventsBytes);
     if (candidates.length === 0 && planned.oldLen === 0) {
-      return { ok: true, archivedTasks: 0, archivedEventsBytes: 0, keptTasks: board.length, batch: null };
+      return { ok: true, archivedTasks: 0, archivedEventsBytes: 0, keptTasks: board.length, removedRunRefs: 0, packedRefs: false, warnings: [], batch: null };
     }
 
     const treeRows = new Map(readTasksTree(repo).map((entry) => [entry.id, entry.blobSha]));
@@ -239,7 +290,20 @@ export function gcArchive(repo, { before, keepEventsBytes = DEFAULT_KEEP_EVENTS_
     index.batches.push(batch);
     for (const task of candidates) index.tasks[task.id] = { ref, path: task.id };
     if (!writeArchiveIndex(repo, index)) throw new Error("could not write " + ARCHIVE_INDEX_REF);
-    return { ok: true, archivedTasks: candidates.length, archivedEventsBytes: planned.oldLen, keptTasks: result.tasks.length, batch };
+    // Git-native cleanup after the batch is durable: drop run/announcement refs for
+    // the archived ids, then pack loose refs. Neither step may fail the archive.
+    const cleaned = cleanupTaskRefs(repo, candidates.map((task) => task.id), { now });
+    const packed = packRefs(repo);
+    return {
+      ok: true,
+      archivedTasks: candidates.length,
+      archivedEventsBytes: planned.oldLen,
+      keptTasks: result.tasks.length,
+      removedRunRefs: cleaned.removedRunRefs,
+      packedRefs: packed.ok,
+      warnings: [...cleaned.warnings, ...packed.warnings],
+      batch,
+    };
   }
   return { ok: false, code: "contention" };
 }

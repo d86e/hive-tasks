@@ -543,9 +543,10 @@ function run(argv) {
       }
       fail("could not gc: the task board kept changing; retry", 1);
     }
-    const payload = { archivedTasks: result.archivedTasks, archivedEventsBytes: result.archivedEventsBytes, keptTasks: result.keptTasks, batch: result.batch };
+    for (const warning of result.warnings || []) process.stderr.write("hive-tasks: warning: " + warning + "\n");
+    const payload = { archivedTasks: result.archivedTasks, archivedEventsBytes: result.archivedEventsBytes, keptTasks: result.keptTasks, removedRunRefs: result.removedRunRefs || 0, packedRefs: Boolean(result.packedRefs), warnings: result.warnings || [], batch: result.batch };
     if (options.json) return process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
-    process.stdout.write("archived " + result.archivedTasks + " task(s); archived events: " + result.archivedEventsBytes + " byte(s); kept " + result.keptTasks + " task(s)\n");
+    process.stdout.write("archived " + result.archivedTasks + " task(s); archived events: " + result.archivedEventsBytes + " byte(s); kept " + result.keptTasks + " task(s); removed " + (result.removedRunRefs || 0) + " run ref(s); packed refs: " + (result.packedRefs ? "yes" : "no") + "\n");
     if (result.batch) process.stdout.write("batch: " + result.batch.ref + "\n");
     return;
   }

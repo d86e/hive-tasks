@@ -25,6 +25,7 @@ All notable changes to this project are documented here. The format follows
 - `test/gc.test.mjs`: run/lease/board ref cleanup (live leases kept), packed-refs file
   creation, update-ref failure does not abort the archive, pack-refs failure only warns,
   and the idempotent second run reports zero removed refs and no packing.
+
 ## [1.12.0] - 2026-12-07
 
 ### Added

@@ -28,6 +28,19 @@ function blobText(dir, ref, filePath) {
   return git(dir, ["cat-file", "blob", ref + ":" + filePath]);
 }
 
+function refExists(dir, ref) {
+  return spawnSync("git", ["rev-parse", "--verify", "--quiet", ref], { cwd: dir }).status === 0;
+}
+
+function writeBlobRef(dir, ref, value) {
+  const blob = git(dir, ["hash-object", "-w", "--stdin"], { input: JSON.stringify(value) });
+  git(dir, ["update-ref", ref, blob]);
+}
+
+function packedRefsFile(dir) {
+  return path.join(dir, ".git", "packed-refs");
+}
+
 function blobBytes(dir, ref, filePath) {
   const result = spawnSync("git", ["cat-file", "blob", ref + ":" + filePath], { cwd: dir });
   assert.equal(result.status, 0, String(result.stderr || ""));
@@ -188,6 +201,9 @@ test("gc is idempotent when nothing new is old enough", () => {
   assert.equal(second.archivedEventsBytes, 0);
   assert.equal(second.batch, null);
   assert.equal(second.keptTasks, first.keptTasks);
+  assert.equal(second.removedRunRefs, 0);
+  assert.equal(second.packedRefs, false);
+  assert.deepEqual(second.warnings, []);
   assert.deepEqual(archiveRefs(dir), refsAfterFirst);
   assert.deepEqual(archiveIndex(dir), indexAfterFirst);
   assert.equal(git(dir, ["rev-parse", "refs/hive/v1/tasks"]), treeAfterFirst);
@@ -227,6 +243,73 @@ test("an events-only gc records a batch with zero tasks", () => {
   assert.equal(result.keptTasks, 1);
   assert.equal(result.batch.tasks, 0);
   assert.equal(git(dir, ["ls-tree", "--name-only", "refs/hive/v1/tasks"]).trim(), pending);
+});
+
+test("gc deletes run refs and task announcements, keeps live leases, and packs refs", () => {
+  const dir = makeRepo();
+  const archivedId = done(dir, "settled task");
+  git(dir, ["update-ref", "refs/hive/v1/runs/" + archivedId, "HEAD"]);
+  const old = "2020-01-01T00:00:00.000Z";
+  writeBlobRef(dir, "refs/hive/v1/lease/src/a.ts/__key__", {
+    v: 1, agent: "agent-A", task: archivedId, key: "src/a.ts", startedAt: old, expiresAt: old,
+  });
+  writeBlobRef(dir, "refs/hive/v1/board/agent-A/__key__", {
+    v: 1, agent: "agent-A", task: archivedId, state: "working", files: [], updatedAt: old,
+  });
+  // An unexpired lease from another task is not touched.
+  writeBlobRef(dir, "refs/hive/v1/lease/src/live.ts/__key__", {
+    v: 1, agent: "agent-B", task: archivedId, key: "src/live.ts",
+    startedAt: old, expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+
+  const result = j(dir, ["gc", "--archive", "--before", FUTURE, "--json"]);
+  assert.equal(result.archivedTasks, 1);
+  assert.equal(result.removedRunRefs, 1);
+  assert.equal(result.packedRefs, true);
+  assert.deepEqual(result.warnings, []);
+  assert.equal(refExists(dir, "refs/hive/v1/runs/" + archivedId), false);
+  assert.equal(refExists(dir, "refs/hive/v1/lease/src/a.ts/__key__"), false);
+  assert.equal(refExists(dir, "refs/hive/v1/board/agent-A/__key__"), false);
+  assert.equal(refExists(dir, "refs/hive/v1/lease/src/live.ts/__key__"), true, "a live lease is kept");
+  assert.equal(fs.existsSync(packedRefsFile(dir)), true, "pack-refs wrote .git/packed-refs");
+});
+
+test("a failed run-ref update is recorded and does not abort the archive", () => {
+  const dir = makeRepo();
+  const first = done(dir, "first");
+  const second = done(dir, "second");
+  git(dir, ["update-ref", "refs/hive/v1/runs/" + first, "HEAD"]);
+  git(dir, ["update-ref", "refs/hive/v1/runs/" + second, "HEAD"]);
+  const lock = path.join(dir, ".git", "refs", "hive", "v1", "runs", first + ".lock");
+  fs.writeFileSync(lock, "locked");
+  let result;
+  try {
+    result = j(dir, ["gc", "--archive", "--before", FUTURE, "--json"]);
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+  assert.equal(result.archivedTasks, 2);
+  assert.equal(result.removedRunRefs, 1);
+  assert.ok(result.warnings.some((warning) => /could not delete refs\/hive\/v1\/runs\//.test(warning)), JSON.stringify(result.warnings));
+  assert.equal(refExists(dir, "refs/hive/v1/runs/" + first), true, "the locked ref stays");
+  assert.equal(refExists(dir, "refs/hive/v1/runs/" + second), false, "the other ref is still deleted");
+});
+
+test("a failed pack-refs only warns and keeps the archive", () => {
+  const dir = makeRepo();
+  done(dir, "packed later");
+  const lockDir = path.join(dir, ".git", "packed-refs.lock");
+  fs.mkdirSync(lockDir);
+  let result;
+  try {
+    result = j(dir, ["gc", "--archive", "--before", FUTURE, "--json"]);
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+  assert.equal(result.archivedTasks, 1);
+  assert.equal(result.packedRefs, false);
+  assert.ok(result.warnings.some((warning) => /pack-refs/.test(warning)), JSON.stringify(result.warnings));
+  assert.equal(archiveRefs(dir).length, 1, "the batch is still written");
 });
 
 test("gc validates its flags", () => {
