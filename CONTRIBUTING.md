@@ -28,6 +28,9 @@ the same pull request and add an RFC under docs/ when behavior changes.
 Publishing runs from CI with npm trusted publishing (no token, signed provenance).
 
 1. Bump version in package.json and add a CHANGELOG entry.
-2. Commit, tag and push: git tag -a v1.0.1 -m v1.0.1 && git push origin main v1.0.1.
-3. Create a GitHub release; .github/workflows/publish.yml verifies the tag, runs tests
-   and publishes.
+2. Commit and push to main: the version change makes .github/workflows/publish.yml run
+   the tests and publish that version (a v* tag, when present, is verified against
+   package.json). A version that is already on npm is skipped.
+3. Tag the release and push the tag when you want a release tag; a v* tag push triggers
+   the same workflow and is a no-op for an already-published version. A GitHub release
+   is release notes only and no longer triggers a publish.
