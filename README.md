@@ -92,7 +92,7 @@ token-tests-ba66                  pending  tester     token tests
 | rm <id> [--force] [--json] | delete a pending/failed/done task; a claimed task is refused (exit 2) unless --force, which releases its announcements first |
 | counts [--json] | live per-state counts, `live`, the superseded count and the oldest pending task, from the lightweight index |
 | reindex [--json] | rebuild and persist the derived task index; read commands never write it |
-| gc --archive --before ISO [--keep-events-mb N] [--json], gc --list [--json] | archive settled history into write-once batch refs and rotate the event log; refuses while a task is claimed |
+| gc --archive --before ISO [--keep-events-mb N] [--json], gc --list [--json] | archive settled history into write-once batch refs, rotate the event log, drop run/announcement refs of archived tasks and pack refs; refuses while a task is claimed |
 | stats [--json] | counts by state and role, plus the oldest pending task (index-backed) |
 
 Exit codes: 0 success, 1 internal error (including a `gc --archive` refused while a task
@@ -274,7 +274,14 @@ $ hive-tasks gc --archive --before 2026-11-01T00:00:00Z --json
   live log is rewritten atomically, so it cannot grow without bound;
 - `archivedEventsBytes` counts the event-log bytes moved out, `keptTasks` is the board
   size after the run; a second run with the same cutoff creates no batch (idempotent);
+- after a batch is written gc also deletes `refs/hive/v1/runs/<id>` for each archived task,
+  drops its expired lease announcements and stale board presence refs, then runs
+  `git pack-refs --all --prune`; a failed ref deletion is reported in `warnings` and a
+  failed pack-refs only warns, never failing the archive;
 - `gc --list [--json]` lists the batches.
+
+Where this fits in the wider day-two map (lesson decay, cross-repo watches):
+[hive docs/OPERATIONS.md](https://github.com/d86e/hive/blob/main/docs/OPERATIONS.md).
 
 ## Deleting a task
 ## Deleting a task

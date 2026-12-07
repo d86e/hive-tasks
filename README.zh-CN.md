@@ -91,7 +91,7 @@ token-tests-ba66                  pending  tester     token tests
 | rm <id> [--force] [--json] | 删除 pending/failed/done 的任务；claimed 的任务默认拒绝（退出码 2），加 --force 会先释放公告再删 |
 | counts [--json] | 各状态存活计数、`live`、superseded 计数和最老 pending 任务，来自轻量索引 |
 | reindex [--json] | 重建并持久化派生任务索引；只读命令永远不写它 |
-| gc --archive --before ISO [--keep-events-mb N] [--json]，gc --list [--json] | 把已终结的历史归档到一次性批次 ref 并轮转事件日志；有 claimed 任务时拒绝 |
+| gc --archive --before ISO [--keep-events-mb N] [--json]，gc --list [--json] | 把已终结的历史归档到一次性批次 ref、轮转事件日志、清掉归档任务的 run/公告 ref 并打包 refs；有 claimed 任务时拒绝 |
 | stats [--json] | 按状态和角色计数，外加最老的 pending 任务；superseded 单独计数（同样走索引） |
 
 退出码：0 成功，1 内部错误（包括有 claimed 任务时 `gc --archive` 的拒绝），2 被拒（已被认领、
@@ -252,7 +252,13 @@ $ hive-tasks gc --archive --before 2026-11-01T00:00:00Z --json
   同一批次 `events.jsonl.gz`，活跃日志原子重写，因此不会无限增长；
 - `archivedEventsBytes` 是移出的事件日志字节数（未压缩），`keptTasks` 是执行后看板大小；同一
   cutoff 再跑一次不会产生新批次（幂等）；
+- 批次写完后还会删除每个归档任务的 `refs/hive/v1/runs/<id>`、其过期 lease 公告和陈旧
+  board presence ref，然后执行 `git pack-refs --all --prune`；删除 ref 失败只记入
+  `warnings` 并继续，pack-refs 失败只告警，都不会让归档失败；
 - `gc --list [--json]` 列出批次。
+
+这一能力在整体日常运维里的位置（经验衰减、跨仓只读订阅）：
+[hive docs/OPERATIONS.md](https://github.com/d86e/hive/blob/main/docs/OPERATIONS.md)。
 
 ## 删除任务
 ## 删除任务

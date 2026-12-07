@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Documentation
+
+- README (en + zh): link the gc section to hive `docs/OPERATIONS.md`, the day-two operations map (lesson decay, cross-repo watches).
+
+## [1.13.0] - 2026-12-07
+
+### Added
+
+- After a gc batch is written, archived tasks are cleaned up in git itself: their
+  `refs/hive/v1/runs/<id>` record, expired task lease announcements and stale board
+  presence refs are deleted, then `git pack-refs --all --prune` packs the loose refs.
+- gc output adds `removedRunRefs`, `packedRefs` and `warnings`. A failing ref deletion is
+  recorded in `warnings` and the archive continues; a failing pack-refs is a warning only.
+
+### Tests
+
+- `test/gc.test.mjs`: run/lease/board ref cleanup (live leases kept), packed-refs file
+  creation, update-ref failure does not abort the archive, pack-refs failure only warns,
+  and the idempotent second run reports zero removed refs and no packing.
 ## [1.12.0] - 2026-12-07
 
 ### Added
