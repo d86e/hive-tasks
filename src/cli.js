@@ -4,7 +4,7 @@ import path from "node:path";
 import { git, out } from "./git.js";
 import { ensureState, repoInfo } from "./repo.js";
 import { DEFAULT_PAGE_LIMIT, cleanupStaleTempIndexes, listRaw, mutate, pageFromEntries, readIndexForRead, readTask, readTasksByIdsAligned, readThinIndex, readyEntries, reindex, repositoryWritable, summarizeEntries } from "./store.js";
-import { create, isDraft, isReady, isReclaimable, isSuperseded, normalizeEffort, normalizeModel, now, order, reopenPatch, transition } from "./task.js";
+import { assertScopePath, create, isDraft, isReady, isReclaimable, isSuperseded, normalizeEffort, normalizeModel, now, order, reopenPatch, transition } from "./task.js";
 import {
   advanceStage,
   currentStage,
@@ -64,6 +64,9 @@ const USAGE = [
   "                                                   claim several cards in one board CAS;",
   "                                                   already-claimed ids are skipped",
   "  hive-tasks renew <id> [--ttl 5m]                 extend a claim",
+  "  hive-tasks unstick [--agent A] [--json]           reopen claims whose TTL expired",
+  "                                                   (recovery for a run that died without",
+  "                                                   releasing its claims)",
   "  hive-tasks plan --file plan.json                 create a whole DAG in one transaction;",
   "                                                   every entry needs acceptance unless draft: true",
   "  hive-tasks done <id> [--sha S] [--verdict pass|fail] [--verify]",
@@ -261,6 +264,7 @@ function planEdit(task, options, map) {
     for (const raw of options.scopeAdd) {
       const path = String(raw).trim();
       if (path === "") throw new Error("edit: --scope-add needs a non-empty path");
+      assertScopePath(path);
       if (!add.includes(path)) add.push(path);
     }
     const remove = [];
@@ -671,6 +675,43 @@ function run(argv) {
     return;
   }
 
+  if (command === "unstick") {
+    // A run that died without releasing its claims (SIGKILL, host crash, a closed
+    // terminal) leaves cards claimed forever: CLI mode has no resident supervisor
+    // to reconcile them, and `ready` never returns a claimed card. Reopen every
+    // claim whose TTL expired so the next round picks the work up again.
+    const actor = options.agent || process.env.HIVE_AGENT || "supervisor";
+    const at = Date.now();
+    let reopened = [];
+    let result;
+    try {
+      result = mutate(repo, (tasks) => {
+        reopened = [];
+        const next = [];
+        for (const task of tasks) {
+          if (!isReclaimable(task, at)) { next.push(task); continue; }
+          const patch = isStaged(task)
+            ? { ...reopenPatch(task, "claim expired (unstick)"), ...resetStage(task, task.stage).patch }
+            : reopenPatch(task, "claim expired (unstick)");
+          reopened.push({ card: transition(task, "pending", patch), previous: task });
+          next.push(reopened[reopened.length - 1].card);
+        }
+        return reopened.length === 0 ? null : next;
+      });
+    } catch (error) {
+      fail(error.message, 2);
+    }
+    if (!result.ok) fail("could not reopen expired claims (task board write contention; retry)", 1);
+    for (const entry of reopened) {
+      releaseLeases(repo, { paths: entry.previous.scope || [], agent: entry.previous.owner || actor });
+      append(repo, { actor: eventActor(actor), kind: "reopen", task: entry.card.id, from: "claimed", reason: "claim expired (unstick)", attempt: entry.card.attempt });
+    }
+    if (options.json) return process.stdout.write(JSON.stringify({ reopened: reopened.map((entry) => entry.card.id) }, null, 2) + "\n");
+    if (reopened.length === 0) return process.stdout.write("no expired claims\n");
+    for (const entry of reopened) process.stdout.write(entry.card.id + "  reopened  " + entry.card.title + "\n");
+    return;
+  }
+
   if (command === "reopen") {
     const id = options.args[0];
     if (!id) fail("reopen needs a task id", 2);
@@ -956,22 +997,27 @@ function run(argv) {
     } catch (error) {
       fail(error.message, 2);
     }
-    const task = create({
-      title: options.title,
-      goal: options.goal,
-      role: options.role,
-      scope: options.scopes,
-      after,
-      priority: options.priority,
-      tags: options.tags,
-      acceptance: options.acceptance || "",
-      reviewOf: options.reviewOf,
-      draft: options.draft,
-      createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
-      stages,
-      effort,
-      model,
-    });
+    let task;
+    try {
+      task = create({
+        title: options.title,
+        goal: options.goal,
+        role: options.role,
+        scope: options.scopes,
+        after,
+        priority: options.priority,
+        tags: options.tags,
+        acceptance: options.acceptance || "",
+        reviewOf: options.reviewOf,
+        draft: options.draft,
+        createdBy: options.agent || process.env.HIVE_AGENT || "unknown",
+        stages,
+        effort,
+        model,
+      });
+    } catch (error) {
+      fail(error.message, 2);
+    }
     const result = mutate(repo, (tasks) => {
       const ids = byId(tasks);
       for (const dep of task.after) if (!ids.has(dep)) throw new Error("unknown dependency: " + dep);

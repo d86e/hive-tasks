@@ -18,6 +18,20 @@ export function toKey(path) {
   return parts.map(encodeSegment).join("/");
 }
 
+/**
+ * The lease key for one path, or null when the path is unusable as a key.
+ * Legacy cards can still carry a scope that only became invalid later (".", "..",
+ * "a/../b"); announcements are advisory metadata, so those entries are skipped
+ * instead of throwing after the claim that already persisted the card.
+ */
+export function keyOrNull(path) {
+  try {
+    return toKey(path);
+  } catch {
+    return null;
+  }
+}
+
 export function leaseRef(key) {
   return NS + "/lease/" + key + "/" + KEY_LEAF;
 }
@@ -70,8 +84,8 @@ function replaceAnnouncement(repo, ref, value) {
 export function claimLeases(repo, { paths, agent, ttlMs, taskId }) {
   const keys = [];
   for (const path of paths) {
-    const key = toKey(path);
-    if (!keys.includes(key)) keys.push(key);
+    const key = keyOrNull(path);
+    if (key !== null && !keys.includes(key)) keys.push(key);
   }
   if (keys.length === 0) return { granted: true, keys, overlaps: [] };
 
@@ -142,7 +156,8 @@ export function listLeases(repo) {
 
 export function releaseLeases(repo, { paths, agent }) {
   const released = [];
-  for (const key of paths.map(toKey)) {
+  for (const key of paths.map(keyOrNull)) {
+    if (key === null) continue;
     const ref = leaseRef(key);
     const current = readBlob(repo, ref);
     if (!current || current.agent !== agent) continue;

@@ -24,6 +24,19 @@ export function normalizeModel(value) {
   return text;
 }
 
+/**
+ * Reject a scope entry that cannot become a lease key: a path whose segments are
+ * all empty ("", ".", "/") or that walks up ("../x"). add and edit validate it
+ * up front; before this check such a card was accepted and only failed at claim
+ * time, which left a claim nobody could release.
+ */
+export function assertScopePath(path) {
+  const parts = String(path).trim().split("/").filter((part) => part && part !== ".");
+  if (parts.length === 0 || parts.some((part) => part === "..")) {
+    throw new Error("invalid scope path: " + JSON.stringify(String(path)) + " (use a repo-relative path such as src/a.ts, or omit --scope)");
+  }
+}
+
 export function slug(title) {
   const base = String(title)
     .toLowerCase()
@@ -43,6 +56,7 @@ export function now() {
 
 export function create({ title, goal, role, scope, after, priority, createdBy, tags, acceptance, reviewOf, stages, draft, effort, model }) {
   if (!title || !title.trim()) throw new Error("title is required");
+  for (const path of Array.isArray(scope) ? scope : []) assertScopePath(path);
   const time = now();
   const firstRole = Array.isArray(stages) && stages[0] ? stages[0].role : null;
   const task = {
