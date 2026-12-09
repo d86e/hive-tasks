@@ -17,7 +17,7 @@ permissions:
 # two publish attempts one after the other so the second sees the version already
 # on npm and skips it instead of racing into a 409.
 concurrency:
-  group: npm-publish
+  group: npm-publish-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -139,13 +139,16 @@ jobs:
           exit 1
 
       - name: Create GitHub release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
           tag="v${version}"
+          if ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+            echo "tag $tag does not exist yet; skipping release"
+            exit 0
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "release $tag already exists"
             exit 0
