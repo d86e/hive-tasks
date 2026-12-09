@@ -14,6 +14,23 @@ All notable changes to this project are documented here. The format follows
 
 - npm: `hive-tasks@1.15.0` on 2026-12-08.
 
+## [1.16.0] - 2026-12-09
+
+### Added
+
+- Scope paths are validated at `add` and `edit`: an entry whose segments are all
+  empty (`""`, `"."`, `"/"`) or that walks up (`"../x"`) is rejected up front.
+  Before this check such a card was accepted and only failed at claim time, leaving a
+  claim nobody could release.
+- Legacy scopes are tolerated on read: a lease path that cannot become a key
+  (`"."`, `".."`, `"a/../b"`) is skipped when claims and releases compute lease
+  keys, so an old card with such a scope no longer throws after the claim persisted.
+- `hive-tasks unstick [--agent A] [--json]`: reopens claims whose TTL expired. This
+  is the recovery path for a run that died without releasing its claims (SIGKILL, host
+  crash, a closed terminal), where CLI mode has no resident supervisor to reconcile and
+  `ready` never returns a claimed card. Leases are released and a `reopen` event is
+  appended per card.
+
 ## [1.14.1] - 2026-12-08
 
 ### Documentation
